@@ -1,19 +1,16 @@
 """
-Nzsqh.py — a single drop of water, in 3D ASCII.
-It swells at the tip of a leaf, falls in slow motion and splashes into a pond under the moon.
+water drop falling into a pond at night
+all of it is just text characters, drawn with numpy + pillow
 
-Setup (once):
     pip install numpy pillow
-
-Run:
-    python Nzsqh.py            -> live window (pre-renders for a few seconds, then plays smoothly)
-    python Nzsqh.py --save     -> renders Nzsqh.mp4 (requires: pip install imageio-ffmpeg)
+    python Nzsqh.py            preview window (renders first, then plays)
+    python Nzsqh.py --save     writes Nzsqh.mp4 (pip install imageio-ffmpeg)
 """
 import argparse, base64, io, math, re, shutil, subprocess, sys, time, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# ---------------------------------------------------------------- canvas
+# --- canvas
 W, H, FPS = 720, 1280, 30
 SIGNATURE = "@you · 2026"
 CW, CH = 5, 9
@@ -35,7 +32,7 @@ def find_font(size, bold=False):
     return ImageFont.load_default()
 
 FONT_HUD = find_font(14)
-CHARS = " " + "".join(sorted(set(RAMP + "·✦♥*+=") - {" "}))
+CHARS = " " + "".join(sorted(set(RAMP + "".join(map(chr, range(33, 127))) + "·✦♥✿❀°●") - {" "}))
 IDX = {c: i for i, c in enumerate(CHARS)}
 RAMP_IDX = np.array([IDX[c] for c in RAMP])
 
@@ -73,7 +70,6 @@ def cells(px, py):
     return np.floor((px - OX) / CW).astype(int), np.floor(py / CH).astype(int)
 
 def accumulate(px, py, lum, col):
-    """Additive light: every point adds its brightness and colour to its cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -83,14 +79,12 @@ def accumulate(px, py, lum, col):
     return L.reshape(ROWS, COLS), C.reshape(ROWS, COLS, 3)
 
 def tone(L, C, exposure, gamma=0.8):
-    """Light per cell -> a letter (denser = brighter) and a colour."""
     v = 1 - np.exp(-L * exposure)
     chars = RAMP_IDX[np.clip((v ** gamma * (len(RAMP) - 1)).astype(int), 0, len(RAMP) - 1)]
     cols = C / (L[..., None] + 1e-9) * (0.25 + 1.0 * v[..., None])
     return chars, cols.astype(np.float32)
 
 def zbuffer(px, py, z):
-    """Solid surfaces: keep the closest point in each cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -113,7 +107,6 @@ def glow(img, k=0.9, blur=5):
     return 1 - np.exp(-1.3 * img)
 
 def caption(dr, text, t, t0, y, colour, size=34, spacing=4):
-    """A short line typed letter by letter (used for the final message)."""
     if t < t0: return
     f = find_font(size)
     n = min(len(text), int((t - t0) * 12))
@@ -136,23 +129,10 @@ def hud(dr, t, code, lines):
 
 def source_from(marker):
     lines = open(__file__, encoding="utf-8").read().splitlines()
-    lines = lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
-    out, doc = [], False
-    for l in lines:
-        s = l.strip()
-        if s.startswith('"""'):
-            if not (s.endswith('"""') and len(s) > 3):
-                doc = not doc
-            continue
-        if doc or s.startswith("#"):
-            continue
-        l = re.sub(r"\s{2,}# .*$", "", l)
-        if l.strip() or (out and out[-1].strip()):
-            out.append(l)
-    return out
+    return lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
 
 
-# ================================================================ signed distance toolkit
+# --- signed distance toolkit
 def smin(a, b, k=0.06):
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
     return b * (1 - h) + a * h - k * h * (1 - h)
@@ -250,13 +230,12 @@ def put(chars, cols, x, y, ch, col):
     cols[r_[ok], c_[ok]] = np.broadcast_to(np.asarray(col, float), ok.shape + (3,))[ok]
 
 
-# ================================================================ the scene
+# --- the scene
 DURATION, TITLE = 18.0, "drop"
 T_REL, T_IMP = 5.2, 7.0
 G = 0.78
 TIP = np.array([0.0, 1.42, 0.0])
-MOON = normalize(np.array([0.08, 0.20, -1.0]))
-FILL = normalize(np.array([0.5, 0.7, 0.8]))
+MOON = normalize(np.array([0.10, 0.27, -1.0]))
 MOONC = np.array([1.0, 0.93, 0.80])
 LEAF_U = normalize(np.array([-0.85, 0.40, -0.40]))
 LEAF_W = normalize(np.cross(LEAF_U, [0, 1.0, 0]))
@@ -273,7 +252,7 @@ def water_height(x, z, t):
         s = t - t0
         if s > 0:
             c, w = 0.42 * s, 0.09 + 0.16 * s
-            h = h + amp * math.exp(-0.11 * s) * np.sin(17 * (r - c)) * np.exp(-((r - c) / w) ** 2) / (1 + 1.4 * r)
+            h = h + amp * math.exp(-0.22 * s) * np.sin(17 * (r - c)) * np.exp(-((r - c) / w) ** 2) / (1 + 1.4 * r)
     s = t - T_IMP
     if 0 < s < 0.9:
         k = math.sin(math.pi * s / 0.9)
@@ -335,7 +314,7 @@ def leaf_point(u, w, lift=0.0):
 def pad_sdf(p, t, cx, cz, R, rot):
     y0 = float(water_height(np.array([cx]), np.array([cz]), t)[0]) + 0.004
     q = p - [cx, y0, cz]
-    c, s = math.cos(rot), math.sin(rot)
+    c, s = math.cos(rot), math.sin(q.shape[0] * 0 + rot)
     lx, lz = q[:, 0] * c + q[:, 2] * s, -q[:, 0] * s + q[:, 2] * c
     rr = np.hypot(lx, lz)
     disc = np.maximum(rr - R, np.abs(q[:, 1] - 0.012 * (rr / R) ** 4) - 0.006)
@@ -350,7 +329,7 @@ def object_parts(t):
         parts.append(("drop", lambda p: smin(ellipsoid(p, c, rad), limb(p, TIP + [0, 0.005, 0], c, 0.012, neck), 0.03)))
     else:
         parts.append(("drop", lambda p: ellipsoid(p, c, rad)))
-        r2 = 0.012 + 0.023 * smooth(T_REL + 1.5, DURATION, t)
+        r2 = 0.012 + 0.05 * smooth(T_REL + 1.5, DURATION, t)
         parts.append(("drop", lambda p: ellipsoid(p, TIP + [0, -r2 * 1.1 - 0.01, 0], np.array([r2, r2 * 1.1, r2]))))
     for u, w, r in DEW:
         parts.append(("drop", lambda p, c=leaf_point(u, w, r * 0.6), r=r: ellipsoid(p, c, np.array([r, r * 0.7, r]))))
@@ -366,23 +345,22 @@ def object_parts(t):
 def sky(d, t, rng_noise=None):
     y = d[:, 1]
     el = np.clip(y, 0, 1)
-    col = np.array([0.30, 0.36, 0.52]) * (1 - el[:, None] ** 0.4) + np.array([0.06, 0.08, 0.17]) * el[:, None] ** 0.4
+    col = np.array([0.15, 0.19, 0.30]) * (1 - el[:, None] ** 0.45) + np.array([0.012, 0.016, 0.05]) * el[:, None] ** 0.45
     uv = d[:, [0, 2]] / (np.abs(y)[:, None] + 0.25)
     cl = vnoise(np.stack([uv[:, 0] * 2 + t * 0.03, uv[:, 1] * 5, np.zeros(len(d))], 1)) * 0.65
     cl = cl + vnoise(np.stack([uv[:, 0] * 6, uv[:, 1] * 13, np.ones(len(d))], 1)) * 0.35
     cm = d @ MOON
-    cloud = np.clip(cl - 0.48, 0, 1) * 2.2 * smooth(0.02, 0.2, np.abs(y))
-    col = col + cloud[:, None] * (np.array([0.22, 0.24, 0.32]) + MOONC * 0.9 * np.exp((cm - 1) * 6)[:, None])
+    cloud = np.clip(cl - 0.48, 0, 1) * 2.2
+    col = col + cloud[:, None] * (np.array([0.10, 0.11, 0.16]) + MOONC * 0.5 * np.exp((cm - 1) * 9)[:, None])
     star = hash3(np.floor(d * 160)) > 0.993
     col = col + (star & (y > 0.05))[:, None] * 0.55 * (1 - cloud[:, None])
-    col = col + MOONC * (0.35 * np.exp((cm - 1) * 25) + 0.6 * np.exp((cm - 1) * 300))[:, None]
+    col = col + MOONC * (0.25 * np.exp((cm - 1) * 30) + 0.5 * np.exp((cm - 1) * 300))[:, None]
     disk = cm > math.cos(0.05)
     craters = 0.75 + 0.25 * vnoise(d * 90)
-    col[disk] = MOONC * 1.4 * craters[disk, None]
+    col[disk] = MOONC * 1.8 * craters[disk, None]
     az = np.arctan2(d[:, 0], -d[:, 2])
-    tree = 0.008 + 0.04 * vnoise(np.stack([az * 7, np.zeros_like(az), np.zeros_like(az)], 1)) ** 2 + 0.014 * vnoise(np.stack([az * 70, np.ones_like(az), np.zeros_like(az)], 1))
-    col[y < tree] = np.array([0.03, 0.045, 0.075]) * (0.7 + 0.6 * hash3(np.floor(d * 300))[y < tree, None])
-    sky.star = star & (y > 0.05) & (cloud < 0.3) & (y >= tree)
+    tree = 0.035 + 0.035 * vnoise(np.stack([az * 5, np.zeros_like(az), np.zeros_like(az)], 1)) + 0.02 * vnoise(np.stack([az * 23, np.ones_like(az), np.zeros_like(az)], 1))
+    col[y < tree] = np.array([0.006, 0.009, 0.014])
     return col
 
 def world_behind(d, t):
@@ -404,17 +382,17 @@ def water_drop_shade(P, n, D, t, gain=1.0):
     d2 = refract(d1, -n, 1.33)
     d2 = normalize(d2 * np.array([-1, 1, -1]) * 0.6 + d1 * 0.4)
     col = F[:, None] * world_behind(R, t) + (1 - F[:, None]) * world_behind(d2, t) * 0.95
-    glint = np.clip(R @ MOON, 0, 1) ** 300 * 6 + np.clip(R @ FILL, 0, 1) ** 60 * 1.2
+    glint = np.clip(R @ MOON, 0, 1) ** 400 * 6
     return (col + MOONC * glint[:, None]) * gain
 
 def camera(t):
-    keys = [(0.0, (0.20, 1.60, 0.70), (0.0, 1.33, 0.0)),
-            (4.9, (0.10, 1.50, 0.52), (0.0, 1.31, 0.0)),
+    keys = [(0.0, (0.46, 1.60, 0.66), (0.0, 1.33, 0.0)),
+            (4.9, (0.26, 1.50, 0.52), (0.0, 1.31, 0.0)),
             (6.0, (0.42, 0.95, 0.95), (0.0, 0.80, 0.0)),
-            (7.0, (0.50, 0.30, 0.95), (0.0, 0.15, 0.0)),
-            (11.0, (-0.40, 0.33, 1.05), (0.0, 0.14, 0.0)),
-            (16.6, (0.15, 1.05, 2.45), (0.0, 0.45, -0.6)),
-            (18.0, (0.17, 1.08, 2.55), (0.0, 0.46, -0.6))]
+            (7.0, (0.72, 0.25, 1.22), (0.0, 0.16, 0.0)),
+            (11.5, (-0.55, 0.30, 1.30), (0.0, 0.17, 0.0)),
+            (17.0, (0.25, 2.30, 2.70), (0.0, 0.55, -0.25)),
+            (18.0, (0.27, 2.34, 2.76), (0.0, 0.56, -0.25))]
     ts = [k[0] for k in keys]
     i = int(np.clip(np.searchsorted(ts, t) - 1, 0, len(keys) - 2))
     s = (t - ts[i]) / (ts[i + 1] - ts[i])
@@ -459,7 +437,6 @@ class Renderer:
         d = normalize(f[None] + (r[None] * self.u[:, None] + up[None] * self.v[:, None]) / F)
         o = np.tile(eye, (len(d), 1))
         col = sky(d, t)
-        STAR = np.zeros((ROWS, COLS), bool); STAR[self.iy, self.ix] = sky.star
         depth = np.full(len(d), np.inf)
         s, jet, crown, ring = splash(t)
         ymax = 0.06 + max(jet + 0.06, crown + 0.06, 0.0)
@@ -470,9 +447,6 @@ class Renderer:
         parts = object_parts(t)
         osdf = lambda p: blend(parts, p, 1e-4)
         ho, To = march_from(osdf, o, d, np.zeros(len(d)), steps=90, tmax=12.0)
-        flat = ~hw & down
-        hw = hw | flat
-        Tw[flat] = eye[1] / np.maximum(-d[flat, 1], 1e-4)
         Tw[~hw] = np.inf; To[~ho] = np.inf
         use_o = ho & (To < Tw)
         use_w = hw & ~use_o
@@ -480,19 +454,16 @@ class Renderer:
             k = np.flatnonzero(use_w)
             P, D = o[k] + d[k] * Tw[k, None], d[k]
             n = normals(wsdf, P, 0.004)
-            n[flat[k]] = [0, 1.0, 0]
-            far = np.clip((Tw[k] - 2.5) / 5, 0, 1)[:, None]
-            n = normalize(n * (1 - far) + np.array([0, 1.0, 0]) * far)
             thin = water_sdf(P, t)[1] < 0.02
             ndv = np.clip(-(n * D).sum(1), 0, 1)
             Fr = 0.02 + 0.98 * (1 - ndv) ** 5
             R = D + 2 * ndv[:, None] * n
             R[:, 1] = np.abs(R[:, 1])
-            deep = np.array([0.03, 0.07, 0.09])
+            deep = np.array([0.008, 0.026, 0.034]) + np.array([0.02, 0.05, 0.06]) * np.clip(n[:, 1] - 0.9, 0, 1)[:, None] * 0
             wc = Fr[:, None] * sky(R, t) * 1.15 + (1 - Fr[:, None]) * deep
             wc = wc + MOONC * (np.clip(R @ MOON, 0, 1) ** 900 * 5)[:, None]
             dist = np.hypot(P[:, 0], P[:, 2])
-            wc = wc + np.array([0.5, 0.55, 0.7]) * (np.clip(R @ FILL, 0, 1) ** 40 * 0.5)[:, None]
+            wc = wc * np.exp(-np.clip(Tw[k] - 6, 0, None) * 0.08)[:, None]
             if thin.any():
                 wc[thin] = water_drop_shade(P[thin], n[thin], D[thin], t, 1.1)
             col[k] = wc
@@ -515,13 +486,13 @@ class Renderer:
                     q = P[m] - TIP
                     uu, ww = q @ LEAF_U, q @ LEAF_W
                     vein = np.exp(-(ww / 0.008) ** 2) * 0.8 + 0.35 * (np.sin((uu * 1.0 + np.abs(ww) * 1.6) * 38) > 0.82)
-                    alb = np.array([0.16, 0.50, 0.10]) * (0.75 + 0.5 * vnoise(P[m] * 40))[:, None] + np.array([0.18, 0.30, 0.08]) * vein[:, None]
+                    alb = np.array([0.10, 0.34, 0.07]) * (0.75 + 0.5 * vnoise(P[m] * 40))[:, None] + np.array([0.18, 0.30, 0.08]) * vein[:, None]
                     glow_ = np.array([0.55, 0.85, 0.20]) * (np.clip(-(nn @ MOON), 0, 1) ** 1.5 * 0.0 + np.clip(D[m] @ MOON, 0, 1) ** 6)[:, None] * 0.7
                 else:
                     q = P[m]
-                    alb = np.array([0.14, 0.42, 0.16]) * (0.8 + 0.4 * vnoise(q * 25))[:, None]
+                    alb = np.array([0.08, 0.26, 0.10]) * (0.8 + 0.4 * vnoise(q * 25))[:, None]
                     glow_ = 0.0
-                diff = np.clip(nn @ MOON, 0, 1)[:, None] * MOONC * 1.2 + np.clip(nn @ FILL, 0, 1)[:, None] * np.array([0.55, 0.62, 0.8]) + np.array([0.12, 0.14, 0.22])
+                diff = np.clip(nn @ MOON, 0, 1)[:, None] * MOONC * 0.9 + np.array([0.10, 0.12, 0.2])
                 ndv = np.clip(-(nn * D[m]).sum(1), 0, 1)
                 R = D[m] + 2 * ndv[:, None] * nn
                 sheen = (0.04 + 0.5 * (1 - ndv) ** 5)[:, None] * sky(R, t) + MOONC * (np.clip(R @ MOON, 0, 1) ** 120 * 1.5)[:, None]
@@ -551,19 +522,18 @@ class Renderer:
         chars = RAMP_IDX[lvl]
         faint = (~solid) & (lum < 0.09)
         chars = np.where(faint, np.where(self.noise > 0.55, IDX["."], 0), chars)
-        star = STAR & ~solid
-        chars = np.where(star, np.where(lum > 0.5, IDX["+"], IDX["·"]), chars)
-        cols = (L * 1.6).astype(np.float32)
+        cols = (L * 1.3).astype(np.float32)
         cols[faint] = np.maximum(cols[faint], 0.05)
         chars[int(955 / CH):] = 0
         cols *= smooth(0, 1.2, t) * (1 - 0.0 * smooth(DURATION - 0.6, DURATION, t))
-        im = Image.fromarray((glow(to_pixels(chars, cols), 0.75, 4) * 255).astype(np.uint8))
+        im = Image.fromarray((glow(to_pixels(chars, cols), 0.6, 4) * 255).astype(np.uint8))
         hud(ImageDraw.Draw(im), t, self.code, [])
         return np.asarray(im)
+
+
 KEYWORDS = {"def", "for", "in", "return", "if", "else", "import", "np", "range", "not", "class", "self"}
 
 def type_code(dr, code, t, y0):
-    """The source code typing itself at the bottom of the screen."""
     left, lines = int(t * 40), []
     for l in code:
         if left <= 0: break
@@ -580,9 +550,8 @@ def type_code(dr, code, t, y0):
         if k == len(lines[first:]) - 1 and int(t * 3) % 2 == 0:
             dr.rectangle([x + 1, y + 2, x + 8, y + 17], fill=(230, 120, 160))
 
-# ================================================================ playback / export
-# Frames are too heavy to render live at 30 fps, so they are pre-rendered on every
-# CPU core and then played back at exactly 30 fps.
+# --- playback / export
+# too slow to draw live, so render everything first on all cores then play it back at 30fps
 _RENDERER, _SIZE = None, None
 
 def _init_worker(size):

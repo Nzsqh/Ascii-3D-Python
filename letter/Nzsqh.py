@@ -1,19 +1,16 @@
 """
-Nzsqh.py — an ASCII envelope appears, a cursor clicks the heart seal,
-the letter opens, a red rose blooms and "For You" is handwritten below it.
+envelope opens, a rose grows, "For You" gets handwritten under it
+all of it is just text characters, drawn with numpy + pillow
 
-Setup (once):
     pip install numpy pillow
-
-Run:
-    python Nzsqh.py            -> live window (pre-renders for a few seconds, then plays smoothly)
-    python Nzsqh.py --save     -> renders Nzsqh.mp4 (requires: pip install imageio-ffmpeg)
+    python Nzsqh.py            preview window (renders first, then plays)
+    python Nzsqh.py --save     writes Nzsqh.mp4 (pip install imageio-ffmpeg)
 """
 import argparse, io, math, re, shutil, subprocess, sys, time
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# ---------------------------------------------------------------- settings
+# --- settings
 W, H, FPS, DURATION = 720, 1280, 30, 17.0
 CW, CH = 7, 13
 COLS, ROWS = W // CW, H // CH
@@ -34,7 +31,7 @@ GREEN = np.array([0.30, 0.85, 0.40])
 LEVELS = [".,:'`", ";-~=+<>", "()[]{}|/\\", "aeonuvxzcsr", "$&8%#@B0QS"]
 EXTRA = "♥·o*+|/\\-_()v^●°"
 
-# ---------------------------------------------------------------- fonts
+# --- fonts
 def find_font(size):
     for name in ["DejaVuSansMono.ttf", "consola.ttf", "Consolas.ttf", "Menlo.ttc",
                  "LiberationMono-Regular.ttf", "cour.ttf", "Courier New.ttf"]:
@@ -71,13 +68,12 @@ def smooth(a, b, x):
 def normalize(v):
     return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-9)
 
-# ---------------------------------------------------------------- envelope
+# --- envelope
 EC, ER = COLS // 2, 46            # envelope center (column, row)
 EW, EH = 38, 15                   # half width, half height (in cells)
 TIP = 0.58                        # flap depth
 
 def envelope(opening, noise):
-    """Returns (chars, colors, mask) for the envelope with its flap opened by 'opening' (0..1)."""
     r, c = np.mgrid[0:ROWS, 0:COLS]
     u = (c - EC) / EW                     # -1..1
     v = (r - (ER - EH)) / (2 * EH)        # 0 at the top, 1 at the bottom
@@ -117,9 +113,8 @@ def heart_mask(scale):
     y = -(r - (ER + 1.5)) / (6.2 * scale)
     return (x * x + y * y - 1) ** 3 - x * x * y ** 3 <= 0, y
 
-# ---------------------------------------------------------------- 3D rose
+# --- 3D rose
 def rose():
-    """The classic parametric rose (a spiral surface of petals)."""
     x, th = np.meshgrid(np.linspace(0, 1, 50), np.linspace(-2 * np.pi, 15 * np.pi, 1800))
     phi = (np.pi / 2) * np.exp(-th / (8 * np.pi))
     X = 1 - 0.5 * ((5 / 4) * (1 - np.mod(3.6 * th, 2 * np.pi) / np.pi) ** 2 - 1 / 4) ** 2
@@ -143,7 +138,7 @@ HEAD = (W / 2, 400.0)                 # where the flower sits on screen
 TILT = 55
 STEM_BOTTOM = 830.0
 
-# ---------------------------------------------------------------- renderer
+# --- renderer
 class Renderer:
     def __init__(self):
         rng = np.random.default_rng(3)
@@ -348,7 +343,6 @@ def glow(img):
 KEYWORDS = {"def", "for", "in", "return", "if", "else", "import", "np", "range", "not", "class", "self"}
 
 def type_code(dr, code, t, y0):
-    """The source code typing itself at the bottom of the screen."""
     left, lines = int(t * 40), []
     for l in code:
         if left <= 0: break
@@ -365,7 +359,7 @@ def type_code(dr, code, t, y0):
         if k == len(lines[first:]) - 1 and int(t * 3) % 2 == 0:
             dr.rectangle([x + 1, y + 2, x + 8, y + 17], fill=(230, 120, 160))
 
-# ================================================================ handwritten "For You"
+# --- handwritten "For You"
 def script_font(size):
     for name in ["segoesc.ttf", "Gabriola.ttf", "BRUSHSCI.TTF", "Apple Chancery.ttf", "SnellRoundhand.ttc",
                  "texgyrechorus-mediumitalic.otf", "DejaVuSerif-Italic.ttf", "LiberationSerif-Italic.ttf", "georgiai.ttf"]:
@@ -381,7 +375,6 @@ def script_font(size):
 _INK = None
 
 def ink():
-    """The text rendered once as a greyscale mask."""
     global _INK
     if _INK is None:
         m = Image.new("L", (W, 200))
@@ -413,9 +406,8 @@ def handwrite(im, t):
     out = 1 - (1 - base) * (1 - np.clip(layer + 1.2 * blur, 0, 1))
     im.paste(Image.fromarray((out * 255).astype(np.uint8)), (0, y0))
 
-# ================================================================ playback / export
-# Frames are too heavy to render live at 30 fps, so they are pre-rendered on every
-# CPU core and then played back at exactly 30 fps.
+# --- playback / export
+# too slow to draw live, so render everything first on all cores then play it back at 30fps
 _RENDERER, _SIZE = None, None
 
 def _init_worker(size):

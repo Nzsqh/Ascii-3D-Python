@@ -1,19 +1,16 @@
 """
-Nzsqh.py — a street lamp in the rain at night, in 3D ASCII.
-The lamp flickers on, the puddles catch its light and the neon sign, and the city appears behind.
+street lamp in the rain
+all of it is just text characters, drawn with numpy + pillow
 
-Setup (once):
     pip install numpy pillow
-
-Run:
-    python Nzsqh.py            -> live window (pre-renders for a few seconds, then plays smoothly)
-    python Nzsqh.py --save     -> renders Nzsqh.mp4 (requires: pip install imageio-ffmpeg)
+    python Nzsqh.py            preview window (renders first, then plays)
+    python Nzsqh.py --save     writes Nzsqh.mp4 (pip install imageio-ffmpeg)
 """
 import argparse, base64, io, math, re, shutil, subprocess, sys, time, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# ---------------------------------------------------------------- canvas
+# --- canvas
 W, H, FPS = 720, 1280, 30
 SIGNATURE = "@you · 2026"
 CW, CH = 5, 9
@@ -35,7 +32,7 @@ def find_font(size, bold=False):
     return ImageFont.load_default()
 
 FONT_HUD = find_font(14)
-CHARS = " " + "".join(sorted(set(RAMP + "·✦♥*+=") - {" "}))
+CHARS = " " + "".join(sorted(set(RAMP + "".join(map(chr, range(33, 127))) + "·✦♥✿❀°●") - {" "}))
 IDX = {c: i for i, c in enumerate(CHARS)}
 RAMP_IDX = np.array([IDX[c] for c in RAMP])
 
@@ -73,7 +70,6 @@ def cells(px, py):
     return np.floor((px - OX) / CW).astype(int), np.floor(py / CH).astype(int)
 
 def accumulate(px, py, lum, col):
-    """Additive light: every point adds its brightness and colour to its cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -83,14 +79,12 @@ def accumulate(px, py, lum, col):
     return L.reshape(ROWS, COLS), C.reshape(ROWS, COLS, 3)
 
 def tone(L, C, exposure, gamma=0.8):
-    """Light per cell -> a letter (denser = brighter) and a colour."""
     v = 1 - np.exp(-L * exposure)
     chars = RAMP_IDX[np.clip((v ** gamma * (len(RAMP) - 1)).astype(int), 0, len(RAMP) - 1)]
     cols = C / (L[..., None] + 1e-9) * (0.25 + 1.0 * v[..., None])
     return chars, cols.astype(np.float32)
 
 def zbuffer(px, py, z):
-    """Solid surfaces: keep the closest point in each cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -113,7 +107,6 @@ def glow(img, k=0.9, blur=5):
     return 1 - np.exp(-1.3 * img)
 
 def caption(dr, text, t, t0, y, colour, size=34, spacing=4):
-    """A short line typed letter by letter (used for the final message)."""
     if t < t0: return
     f = find_font(size)
     n = min(len(text), int((t - t0) * 12))
@@ -136,23 +129,10 @@ def hud(dr, t, code, lines):
 
 def source_from(marker):
     lines = open(__file__, encoding="utf-8").read().splitlines()
-    lines = lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
-    out, doc = [], False
-    for l in lines:
-        s = l.strip()
-        if s.startswith('"""'):
-            if not (s.endswith('"""') and len(s) > 3):
-                doc = not doc
-            continue
-        if doc or s.startswith("#"):
-            continue
-        l = re.sub(r"\s{2,}# .*$", "", l)
-        if l.strip() or (out and out[-1].strip()):
-            out.append(l)
-    return out
+    return lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
 
 
-# ================================================================ signed distance toolkit
+# --- signed distance toolkit
 def smin(a, b, k=0.06):
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
     return b * (1 - h) + a * h - k * h * (1 - h)
@@ -250,7 +230,7 @@ def put(chars, cols, x, y, ch, col):
     cols[r_[ok], c_[ok]] = np.broadcast_to(np.asarray(col, float), ok.shape + (3,))[ok]
 
 
-# ================================================================ the scene
+# --- the scene
 DURATION, TITLE = 20.0, "street lamp"
 CY = 478.0
 LAMP = np.array([0.8, 2.86, -0.5])
@@ -367,7 +347,7 @@ def ripples(x, z, t, drops):
 
 def lights(t):
     lamp, ne = power(t)
-    return [(LAMP, LAMPC * 2.6 * lamp, 2.8, True),
+    return [(LAMP, LAMPC * 2.0 * lamp, 2.4, True),
             (np.array([-1.35, 2.07, -2.75]), PINK * 1.1 * ne, 1.2, False),
             (np.array([-1.35, 0.9, -2.7]), WARM * 0.8, 1.3, False),
             (np.array([0.65, 1.0, -2.8]), WARM * 0.3, 0.8, False),
@@ -400,7 +380,7 @@ def shade_solid(P, n, D, t, L):
     alb[wall & ~fac] = np.array([0.10, 0.11, 0.14])
     deep = wall & (n[:, 2] > 0.7)
     shopw = deep & (x > -2.4) & (x < -0.3) & (y > 0.15) & (y < 1.75) & (z < -3.05)
-    emit[shopw] = WARM * ((0.55 + 0.25 * vnoise(P[shopw] * 5)) * np.where(np.mod(y[shopw], 0.14) < 0.03, 0.45, 1.0))[:, None]
+    emit[shopw] = WARM * (0.9 + 0.3 * vnoise(P[shopw] * 5))[:, None]
     door = deep & (x > 0.25) & (x < 1.05) & (y < 1.95) & (z < -3.05)
     emit[door] = WARM * 0.25
     u = np.where(fac, x + 0.5, x)
@@ -468,7 +448,7 @@ class Renderer:
         self.v = CY - (self.iy + 0.5) * CH
         self.noise = rng.uniform(0, 1, (ROWS, COLS))
         self.drops = [(rng.uniform(-3, 3), rng.uniform(-2.9, 2.5), rng.uniform(0.5, 1.4), rng.uniform(0, 2)) for _ in range(70)]
-        self.rain = np.stack([rng.uniform(-2.8, 3.2, 1100), rng.uniform(0, 6, 1100), rng.uniform(-2.9, 2.2, 1100)], 1)
+        self.rain = np.stack([rng.uniform(-3.5, 3.5, 900), rng.uniform(0, 6, 900), rng.uniform(-2.9, 4.0, 900)], 1)
         self.code = source_from("def neon_segments")
 
     def image(self, t):
@@ -535,7 +515,7 @@ class Renderer:
                 dist = np.linalg.norm(v, axis=1) + 1e-6
                 cone = smooth(0.72, 0.9, -v[:, 1] / dist)
                 acc += cone / (1 + (dist / 1.1) ** 2) * tmax / 26
-            col = col + LAMPC[None] * (acc * 0.32 * lamp)[:, None]
+            col = col + LAMPC[None] * (acc * 0.09 * lamp)[:, None]
 
         Lb = np.zeros((ROWS, COLS, 3)); Lb[self.iy, self.ix] = col
         Z = np.full((ROWS, COLS), np.inf); Z[self.iy, self.ix] = depth
@@ -543,9 +523,7 @@ class Renderer:
         rp = self.rain.copy()
         rp[:, 1] = np.mod(rp[:, 1] - t * 8.5, 6.0)
         rp[:, 0] = rp[:, 0] + 0.06 * rp[:, 1]
-        vv = LAMP - rp
-        dd = np.linalg.norm(vv, axis=1) + 1e-6
-        lc = LAMPC[None] * (lamp * 3.0 * smooth(0.72, 0.9, vv[:, 1] / dd) / (1 + (dd / 1.4) ** 2))[:, None] + light_at(rp, None, L[1:4]) * 1.2
+        lc = light_at(rp, None, L) * 1.3 + 0.02
         RAIN = np.zeros((ROWS, COLS)); RC = np.zeros((ROWS, COLS, 3))
         for s in np.linspace(0, 0.25, 8):
             q = rp + np.array([-0.06 * s, s, 0]) - eye
@@ -567,7 +545,7 @@ class Renderer:
         chars = np.where(faint, np.where(self.noise > 0.65, IDX["."], 0), chars)
         cols = (Lb * 1.5).astype(np.float32)
         cols[faint] = np.maximum(cols[faint], 0.03)
-        rain_on = (RAIN > 0.22) & (RAIN > lum * 0.7)
+        rain_on = (RAIN > 0.18) & (RAIN > lum * 0.7)
         chars = np.where(rain_on, np.where(self.noise > 0.5, IDX["/"], IDX["|"]), chars)
         cols[rain_on] = (RC[rain_on] / (RC[rain_on].max(1, keepdims=True) + 1e-6) * np.clip(RAIN[rain_on], 0.15, 0.95)[:, None] * 1.6).astype(np.float32)
         chars[int(955 / CH):] = 0
@@ -575,10 +553,11 @@ class Renderer:
         im = Image.fromarray((glow(to_pixels(chars, cols), 0.85, 5) * 255).astype(np.uint8))
         hud(ImageDraw.Draw(im), t, self.code, [])
         return np.asarray(im)
+
+
 KEYWORDS = {"def", "for", "in", "return", "if", "else", "import", "np", "range", "not", "class", "self"}
 
 def type_code(dr, code, t, y0):
-    """The source code typing itself at the bottom of the screen."""
     left, lines = int(t * 40), []
     for l in code:
         if left <= 0: break
@@ -595,9 +574,8 @@ def type_code(dr, code, t, y0):
         if k == len(lines[first:]) - 1 and int(t * 3) % 2 == 0:
             dr.rectangle([x + 1, y + 2, x + 8, y + 17], fill=(230, 120, 160))
 
-# ================================================================ playback / export
-# Frames are too heavy to render live at 30 fps, so they are pre-rendered on every
-# CPU core and then played back at exactly 30 fps.
+# --- playback / export
+# too slow to draw live, so render everything first on all cores then play it back at 30fps
 _RENDERER, _SIZE = None, None
 
 def _init_worker(size):

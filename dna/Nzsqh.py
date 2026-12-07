@@ -1,19 +1,16 @@
 """
-Nzsqh.py — a DNA double helix building itself in 3D ASCII.
-Two backbones twist upwards and every base pair (A-T, G-C) snaps into place.
+dna double helix building itself
+all of it is just text characters, drawn with numpy + pillow
 
-Setup (once):
     pip install numpy pillow
-
-Run:
-    python Nzsqh.py            -> live window (pre-renders for a few seconds, then plays smoothly)
-    python Nzsqh.py --save     -> renders Nzsqh.mp4 (requires: pip install imageio-ffmpeg)
+    python Nzsqh.py            preview window (renders first, then plays)
+    python Nzsqh.py --save     writes Nzsqh.mp4 (pip install imageio-ffmpeg)
 """
 import argparse, base64, io, math, re, shutil, subprocess, sys, time, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# ---------------------------------------------------------------- canvas
+# --- canvas
 W, H, FPS = 720, 1280, 30
 SIGNATURE = "@you · 2026"
 CW, CH = 5, 9
@@ -35,7 +32,7 @@ def find_font(size, bold=False):
     return ImageFont.load_default()
 
 FONT_HUD = find_font(14)
-CHARS = " " + "".join(sorted(set(RAMP + "·✦♥*+=") - {" "}))
+CHARS = " " + "".join(sorted(set(RAMP + "".join(map(chr, range(33, 127))) + "·✦♥✿❀°●") - {" "}))
 IDX = {c: i for i, c in enumerate(CHARS)}
 RAMP_IDX = np.array([IDX[c] for c in RAMP])
 
@@ -73,7 +70,6 @@ def cells(px, py):
     return np.floor((px - OX) / CW).astype(int), np.floor(py / CH).astype(int)
 
 def accumulate(px, py, lum, col):
-    """Additive light: every point adds its brightness and colour to its cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -83,14 +79,12 @@ def accumulate(px, py, lum, col):
     return L.reshape(ROWS, COLS), C.reshape(ROWS, COLS, 3)
 
 def tone(L, C, exposure, gamma=0.8):
-    """Light per cell -> a letter (denser = brighter) and a colour."""
     v = 1 - np.exp(-L * exposure)
     chars = RAMP_IDX[np.clip((v ** gamma * (len(RAMP) - 1)).astype(int), 0, len(RAMP) - 1)]
     cols = C / (L[..., None] + 1e-9) * (0.25 + 1.0 * v[..., None])
     return chars, cols.astype(np.float32)
 
 def zbuffer(px, py, z):
-    """Solid surfaces: keep the closest point in each cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -113,7 +107,6 @@ def glow(img, k=0.9, blur=5):
     return 1 - np.exp(-1.3 * img)
 
 def caption(dr, text, t, t0, y, colour, size=34, spacing=4):
-    """A short line typed letter by letter (used for the final message)."""
     if t < t0: return
     f = find_font(size)
     n = min(len(text), int((t - t0) * 12))
@@ -139,11 +132,11 @@ def source_from(marker):
     return lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
 
 
-# ================================================================ the scene
+# --- the scene
 DURATION, TITLE = 18.0, "dna"
 CX, CY = W / 2, 470.0
 FOCAL = 1150.0
-TURNS, LENGTH, RADIUS = 2.0, 11.0, 1.7     # a double helix: ~10 base pairs per turn
+TURNS, LENGTH, RADIUS = 2.6, 11.0, 1.25    # a double helix: ~10 base pairs per turn
 
 BASES = {"A": np.array([1.0, 0.35, 0.45]), "T": np.array([1.0, 0.80, 0.30]),
          "G": np.array([0.35, 0.85, 1.0]), "C": np.array([0.55, 1.0, 0.55])}
@@ -151,8 +144,7 @@ PAIR = {"A": "T", "T": "A", "G": "C", "C": "G"}
 STRAND1, STRAND2 = np.array([0.75, 0.55, 1.0]), np.array([1.0, 0.45, 0.85])
 
 def helix(n_pairs, rng):
-    """Two backbones twisting around each other, and the base pairs that hold them together."""
-    s = np.linspace(0, 1, 2400)
+    s = np.linspace(0, 1, 1400)
     a = 2 * np.pi * TURNS * s
     y = (s - 0.5) * LENGTH
     back1 = np.stack([RADIUS * np.cos(a), y, RADIUS * np.sin(a)], 1)
@@ -170,19 +162,19 @@ def helix(n_pairs, rng):
 class Renderer:
     def __init__(self):
         rng = np.random.default_rng(23)
-        self.s, self.b1, self.b2, self.rungs = helix(22, rng)
+        self.s, self.b1, self.b2, self.rungs = helix(26, rng)
         self.dust = normalize(rng.normal(0, 1, (900, 3))) * rng.uniform(3, 9, (900, 1))
         self.code = source_from("def helix")
 
     def image(self, t):
         build = smooth(0.4, 8.0, t)                         # the molecule is built from bottom to top
-        M = rot_x(math.radians(12 * math.sin(0.25 * t))) @ rot_y(0.55 * t) @ rot_z(math.radians(-10))
+        M = rot_x(math.radians(12 * math.sin(0.25 * t))) @ rot_y(0.55 * t) @ rot_z(math.radians(-22))
         X, Y, Lm, Cm = [], [], [], []
 
         def add(P, lum, col):
             Q = P @ M.T
             sc = FOCAL / (12.0 - Q[:, 2])
-            X.append(CX + Q[:, 0] * sc * 0.76); Y.append(CY - Q[:, 1] * sc * 0.76)
+            X.append(CX + Q[:, 0] * sc * 0.55); Y.append(CY - Q[:, 1] * sc * 0.55)
             Lm.append(lum * np.clip(0.65 + Q[:, 2] / 3, 0.25, 1.4)); Cm.append(col)
 
         m = self.s <= build
@@ -191,39 +183,38 @@ class Renderer:
             if len(P):
                 # each backbone is a thick tube: add a few offset copies
                 for dx, dz in ((0, 0), (0.08, 0), (-0.08, 0), (0, 0.08), (0, -0.08)):
-                    add(P + [dx, 0, dz], np.full(len(P), 0.3), np.tile(col, (len(P), 1)))
+                    add(P + [dx, 0, dz], np.full(len(P), 0.35), np.tile(col, (len(P), 1)))
                 head = self.s[m][-1] < 1
                 if head:
                     tip = P[-3:]
-                    add(tip, np.full(len(tip), 6.0), np.tile([1.0, 1.0, 1.0], (len(tip), 1)))
+                    add(tip, np.full(len(tip), 6.0), np.ones((len(tip), 3)))
         for (u, p1, p2, b1, b2) in self.rungs:
             g = np.clip((build - u) / 0.04, 0, 1)
             if g <= 0: continue
-            k = np.linspace(0, 1, 120)[:, None]
+            k = np.linspace(0, 1, 60)[:, None]
             mid = (p1 + p2) / 2
             left = p1 + (mid - p1) * k * g                   # each half grows from its backbone
             right = p2 + (mid - p2) * k * g
             snap = math.exp(-((build - u - 0.04) / 0.02) ** 2) if build < 1 else 0.0
             for P, b in ((left, b1), (right, b2)):
-                for dy in (-0.05, 0.05):
-                    add(P + [0, dy, 0], np.full(len(P), 0.75 + 3 * snap), np.tile(BASES[b] * (1 + snap), (len(P), 1)))
+                add(P, np.full(len(P), 0.5 + 3 * snap), np.tile(BASES[b] * (1 + snap), (len(P), 1)))
 
         D = self.dust @ rot_y(0.05 * t).T
         ds = FOCAL / (14.0 - D[:, 2])
-        X.append(CX + D[:, 0] * ds * 0.76); Y.append(CY - D[:, 1] * ds * 0.76)
+        X.append(CX + D[:, 0] * ds * 0.55); Y.append(CY - D[:, 1] * ds * 0.55)
         Lm.append(np.full(len(D), 0.05) * smooth(1, 4, t)); Cm.append(np.tile([0.6, 0.6, 0.9], (len(D), 1)))
 
         L, C = accumulate(np.concatenate(X), np.concatenate(Y), np.concatenate(Lm), np.concatenate(Cm))
         L[int(955 / CH):] = 0
-        chars, cols = tone(L, C, 0.5, 0.8)
+        chars, cols = tone(L, C, 0.7, 0.75)
         im = Image.fromarray((glow(to_pixels(chars, cols), 1.15, 6) * 255).astype(np.uint8))
         hud(ImageDraw.Draw(im), t, self.code, [])
         return np.asarray(im)
 
+
 KEYWORDS = {"def", "for", "in", "return", "if", "else", "import", "np", "range", "not", "class", "self"}
 
 def type_code(dr, code, t, y0):
-    """The source code typing itself at the bottom of the screen."""
     left, lines = int(t * 40), []
     for l in code:
         if left <= 0: break
@@ -240,9 +231,8 @@ def type_code(dr, code, t, y0):
         if k == len(lines[first:]) - 1 and int(t * 3) % 2 == 0:
             dr.rectangle([x + 1, y + 2, x + 8, y + 17], fill=(230, 120, 160))
 
-# ================================================================ playback / export
-# Frames are too heavy to render live at 30 fps, so they are pre-rendered on every
-# CPU core and then played back at exactly 30 fps.
+# --- playback / export
+# too slow to draw live, so render everything first on all cores then play it back at 30fps
 _RENDERER, _SIZE = None, None
 
 def _init_worker(size):

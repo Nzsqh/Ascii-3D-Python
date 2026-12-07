@@ -1,19 +1,16 @@
 """
-Nzsqh.py — a firefly in a meadow at night, in 3D ASCII.
-It takes off from a blade of grass, paints a butterfly of light in the air, and the butterfly flies away.
+firefly painting a butterfly of light
+all of it is just text characters, drawn with numpy + pillow
 
-Setup (once):
     pip install numpy pillow
-
-Run:
-    python Nzsqh.py            -> live window (pre-renders for a few seconds, then plays smoothly)
-    python Nzsqh.py --save     -> renders Nzsqh.mp4 (requires: pip install imageio-ffmpeg)
+    python Nzsqh.py            preview window (renders first, then plays)
+    python Nzsqh.py --save     writes Nzsqh.mp4 (pip install imageio-ffmpeg)
 """
 import argparse, base64, io, math, re, shutil, subprocess, sys, time, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-# ---------------------------------------------------------------- canvas
+# --- canvas
 W, H, FPS = 720, 1280, 30
 SIGNATURE = "@you · 2026"
 CW, CH = 5, 9
@@ -35,7 +32,7 @@ def find_font(size, bold=False):
     return ImageFont.load_default()
 
 FONT_HUD = find_font(14)
-CHARS = " " + "".join(sorted(set(RAMP + "·✦♥*+=") - {" "}))
+CHARS = " " + "".join(sorted(set(RAMP + "".join(map(chr, range(33, 127))) + "·✦♥✿❀°●") - {" "}))
 IDX = {c: i for i, c in enumerate(CHARS)}
 RAMP_IDX = np.array([IDX[c] for c in RAMP])
 
@@ -73,7 +70,6 @@ def cells(px, py):
     return np.floor((px - OX) / CW).astype(int), np.floor(py / CH).astype(int)
 
 def accumulate(px, py, lum, col):
-    """Additive light: every point adds its brightness and colour to its cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -83,14 +79,12 @@ def accumulate(px, py, lum, col):
     return L.reshape(ROWS, COLS), C.reshape(ROWS, COLS, 3)
 
 def tone(L, C, exposure, gamma=0.8):
-    """Light per cell -> a letter (denser = brighter) and a colour."""
     v = 1 - np.exp(-L * exposure)
     chars = RAMP_IDX[np.clip((v ** gamma * (len(RAMP) - 1)).astype(int), 0, len(RAMP) - 1)]
     cols = C / (L[..., None] + 1e-9) * (0.25 + 1.0 * v[..., None])
     return chars, cols.astype(np.float32)
 
 def zbuffer(px, py, z):
-    """Solid surfaces: keep the closest point in each cell."""
     ix, iy = cells(px, py)
     ok = (ix >= 0) & (ix < COLS) & (iy >= 0) & (iy < ROWS)
     key = iy[ok] * COLS + ix[ok]
@@ -113,7 +107,6 @@ def glow(img, k=0.9, blur=5):
     return 1 - np.exp(-1.3 * img)
 
 def caption(dr, text, t, t0, y, colour, size=34, spacing=4):
-    """A short line typed letter by letter (used for the final message)."""
     if t < t0: return
     f = find_font(size)
     n = min(len(text), int((t - t0) * 12))
@@ -136,23 +129,10 @@ def hud(dr, t, code, lines):
 
 def source_from(marker):
     lines = open(__file__, encoding="utf-8").read().splitlines()
-    lines = lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
-    out, doc = [], False
-    for l in lines:
-        s = l.strip()
-        if s.startswith('"""'):
-            if not (s.endswith('"""') and len(s) > 3):
-                doc = not doc
-            continue
-        if doc or s.startswith("#"):
-            continue
-        l = re.sub(r"\s{2,}# .*$", "", l)
-        if l.strip() or (out and out[-1].strip()):
-            out.append(l)
-    return out
+    return lines[next(i for i, l in enumerate(lines) if l.startswith(marker)):]
 
 
-# ================================================================ signed distance toolkit
+# --- signed distance toolkit
 def smin(a, b, k=0.06):
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0, 1)
     return b * (1 - h) + a * h - k * h * (1 - h)
@@ -250,33 +230,23 @@ def put(chars, cols, x, y, ch, col):
     cols[r_[ok], c_[ok]] = np.broadcast_to(np.asarray(col, float), ok.shape + (3,))[ok]
 
 
-# ================================================================ the scene
+# --- the scene
 DURATION, TITLE = 19.0, "firefly"
 T_OFF, T_DRAW, T_DONE, T_ALIVE, T_HOME = 4.8, 6.3, 12.4, 12.9, 15.6
-S = 0.1
+S = 0.085
 FPOS = np.array([0.03, 0.611, 0.0])
-CELL, FIELD = 0.085, 4.0
+CELL, FIELD = 0.085, 2.7
 GLOWC = np.array([0.72, 1.0, 0.30])
 MOON = normalize(np.array([-0.55, 0.42, -0.75]))
 MOONC = np.array([0.55, 0.65, 0.95])
-WING_C = np.array([0.0, 1.02, -0.35])
-WING_S = 0.5
+WING_C = np.array([0.0, 1.06, -0.35])
+WING_S = 0.155
 CY = 478.0
 
-def butterfly():
-    a = np.linspace(0, 2 * np.pi, 1800)
-    m = np.abs(np.angle(np.exp(1j * a)))
-    r = 1.05 * np.exp(-((m - 0.95) / 0.5) ** 2) + 0.68 * np.exp(-((m - 2.3) / 0.42) ** 2) + 0.05
-    r = r * (1 + 0.05 * np.sin(a * 16))
-    outer = np.stack([r * np.sin(a), r * np.cos(a)], 1)
-    inner = outer[::-1] * 0.58
-    body = np.concatenate([np.linspace([0, 0.05], [0, -0.42], 120), np.linspace([0, -0.42], [0, 0.30], 160)])
-    k = np.linspace(0, 1, 160)[:, None]
-    ant = np.concatenate([[0.0, 0.30] + k * [0.22, 0.42] + np.sin(k * np.pi) * [0.05, 0.0],
-                          ([0.0, 0.30] + k * [0.22, 0.42])[::-1],
-                          [0.0, 0.30] + k * [-0.22, 0.42] + np.sin(k * np.pi) * [-0.05, 0.0]])
-    pts = np.concatenate([outer, inner, body, ant])
-    return np.concatenate([pts, np.zeros((len(pts), 1))], 1) * WING_S
+def butterfly(n=3600):
+    th = np.linspace(0, 12 * np.pi, n)
+    r = np.exp(np.sin(th)) - 2 * np.cos(4 * th) + np.sin((2 * th - np.pi) / 24) ** 5
+    return np.stack([r * np.sin(th), r * np.cos(th) - 0.55, np.zeros(n)], 1) * WING_S
 
 def bezier(a, b, c, d, s):
     s = np.clip(s, 0, 1)
@@ -288,7 +258,7 @@ def firefly_path(t, curve):
         return FPOS + [0, 0.002 * math.sin(3 * t), 0]
     if t < T_DRAW:
         s = smooth(T_OFF, T_DRAW, t)
-        return bezier(FPOS, FPOS + [0.30, 0.18, 0.05], start + [0.3, -0.1, 0.25], start, s)
+        return bezier(FPOS, FPOS + [0.05, 0.35, 0], start + [0.3, -0.1, 0.25], start, s)
     if t < T_DONE:
         i = (t - T_DRAW) / (T_DONE - T_DRAW) * (len(curve) - 1)
         k = int(i); f = i - k
@@ -301,14 +271,14 @@ def heading(t, curve):
         return np.array([1.0, 0, 0])
     v = firefly_path(t + 0.03, curve) - firefly_path(t - 0.03, curve)
     v = v / (np.linalg.norm(v) + 1e-9)
-    v[1] *= 0.25
+    v[1] *= 0.4
     return normalize(v * 0.8 + np.array([1.0, 0, 0]) * 0.2 * smooth(T_HOME - 0.6, T_HOME, t))
 
 def lantern(t):
     if T_OFF < t < T_HOME:
         return 1.0
     ph = (t % 2.1) / 2.1
-    return 0.3 + 0.7 * math.exp(-((ph - 0.35) / 0.14) ** 2)
+    return 0.18 + 0.82 * math.exp(-((ph - 0.35) / 0.12) ** 2)
 
 def rot_axis(ax, a):
     ax = ax / np.linalg.norm(ax)
@@ -324,10 +294,10 @@ def insect(t, flying):
     for z in (0.065, -0.065):
         P.append(("eye", lambda q, c=np.array([0.43, -0.03, z]): np.linalg.norm(q - c, axis=1) - 0.045))
         a0 = np.array([0.46, -0.01, z * 0.6])
-        a1 = np.array([0.64, 0.10 + tw, z * 2.0])
-        a2 = np.array([0.86, 0.16 + 2 * tw, z * 3.6 + 0.4 * tw])
-        P.append(("leg", lambda q, a=a0, b=a1: limb(q, a, b, 0.026, 0.02)))
-        P.append(("leg", lambda q, a=a1, b=a2: limb(q, a, b, 0.02, 0.014)))
+        a1 = np.array([0.62, 0.07 + tw, z * 1.7])
+        a2 = np.array([0.80, 0.10 + 2 * tw, z * 2.8 + 0.4 * tw])
+        P.append(("leg", lambda q, a=a0, b=a1: limb(q, a, b, 0.016, 0.012)))
+        P.append(("leg", lambda q, a=a1, b=a2: limb(q, a, b, 0.012, 0.008)))
     P.append(("belly", lambda q: ellipsoid(q, np.array([-0.12, -0.01, 0]), np.array([0.40, 0.065, 0.125]))))
     P.append(("lantern", lambda q: ellipsoid(q, np.array([-0.40, -0.035, 0]), np.array([0.17, 0.05, 0.10]))))
     for side in (1, -1):
@@ -338,8 +308,8 @@ def insect(t, flying):
             hip = np.array([hx, -0.04, 0.05 * side])
             knee = np.array([hx + 0.04 * (k - 1), -0.07, 0.20 * side]) * (1 - e) + (hip + [-0.05, -0.04, 0.06 * side]) * e
             foot = np.array([hx + 0.12 * (k - 1), -0.19, 0.22 * side]) * (1 - e) + (hip + [-0.15, -0.07, 0.05 * side]) * e
-            P.append(("leg", lambda q, a=hip, b=knee: limb(q, a, b, 0.03, 0.022)))
-            P.append(("leg", lambda q, a=knee, b=foot: limb(q, a, b, 0.022, 0.015)))
+            P.append(("leg", lambda q, a=hip, b=knee: limb(q, a, b, 0.018, 0.014)))
+            P.append(("leg", lambda q, a=knee, b=foot: limb(q, a, b, 0.014, 0.009)))
     return P
 
 def main_blade(p):
@@ -357,7 +327,7 @@ def grass(p, t):
     ox = (gx + 0.5 + (hs(1) - 0.5) * 0.45) * CELL
     oz = (gz + 0.5 + (hs(2) - 0.5) * 0.45) * CELL
     h = 0.18 + 0.33 * hs(3) ** 1.4
-    near = np.hypot(ox - 0.03, oz) < 0.2
+    near = np.hypot(ox - 0.0, oz) < 0.16
     h = np.where(near, 0.12, h)
     ang = hs(4) * 2 * np.pi
     lean = 0.03 * hs(5) + 0.012 * np.sin(1.3 * t + ox * 2.1 + hs(6) * 6)
@@ -399,17 +369,16 @@ def sky(d, t):
     az = np.arctan2(d[:, 0], -d[:, 2])
     tree = 0.02 + 0.06 * vnoise(np.stack([az * 6, np.zeros_like(az), np.zeros_like(az)], 1)) ** 2 + 0.02 * vnoise(np.stack([az * 50, np.ones_like(az), np.zeros_like(az)], 1))
     col[y < tree] = np.array([0.012, 0.016, 0.025])
-    sky.star = star & (y >= tree)
     return col
 
 def camera(t):
-    keys = [(0.0, (0.175, 0.712, 0.085), (0.025, 0.607, 0.0)),
-            (4.6, (0.11, 0.712, 0.155), (0.025, 0.609, 0.0)),
+    keys = [(0.0, (0.10, 0.665, 0.33), (0.03, 0.612, 0.0)),
+            (4.6, (0.24, 0.64, 0.24), (0.03, 0.612, 0.0)),
             (6.3, (0.55, 0.78, 2.30), (0.0, 0.95, -0.30)),
             (12.4, (-0.35, 0.80, 2.45), (0.0, 0.98, -0.30)),
-            (15.2, (-0.25, 0.95, 2.70), (0.10, 1.45, -1.2)),
-            (17.2, (0.10, 0.725, 0.20), (0.025, 0.609, 0.0)),
-            (19.0, (0.17, 0.713, 0.09), (0.025, 0.607, 0.0))]
+            (14.2, (-0.20, 0.95, 2.60), (0.05, 1.30, -0.70)),
+            (16.6, (-0.12, 0.70, 0.36), (0.03, 0.62, 0.0)),
+            (19.0, (0.12, 0.665, 0.34), (0.03, 0.613, 0.0))]
     ts = [k[0] for k in keys]
     i = int(np.clip(np.searchsorted(ts, t) - 1, 0, len(keys) - 2))
     s = (t - ts[i]) / (ts[i + 1] - ts[i])
@@ -444,9 +413,9 @@ class Renderer:
         x = pts[:, 0]
         pts[:, 2] = np.abs(x) * math.sin(flap)
         pts[:, 0] = x * math.cos(flap)
-        lift = smooth(0.3, 3.6, a) ** 1.4
-        pts = pts * (1 - 0.7 * lift) @ rot_y(0.5 * lift).T
-        return pts + WING_C + np.array([0.4, 1.8, -3.0]) * lift, np.ones(len(pts)) * (1 - smooth(2.8, 3.8, a))
+        lift = smooth(0.6, 6.0, a) ** 1.6
+        pts = pts * (1 - 0.65 * lift) @ rot_y(0.5 * lift).T
+        return pts + WING_C + np.array([0.35, 1.7, -2.4]) * lift, np.ones(len(pts)) * (1 - smooth(4.0, 6.0, a))
 
     def image(self, t):
         eye, f, r, up, F = camera(t)
@@ -454,13 +423,11 @@ class Renderer:
         o = np.tile(eye, (len(d), 1))
         n_ = len(d)
         col = sky(d, t)
-        STAR = np.zeros((ROWS, COLS), bool); STAR[self.iy, self.ix] = sky.star
-        BUG = np.zeros((ROWS, COLS), bool)
         depth = np.full(n_, np.inf)
         flying = smooth(T_OFF - 0.3, T_OFF + 0.2, t) * (1 - smooth(T_HOME - 0.4, T_HOME, t))
         pos = firefly_path(t, self.curve)
         fw = heading(t, self.curve)
-        fw = normalize(fw + np.array([0, 0.2, 0]) * flying)
+        fw = normalize(fw + np.array([0, 0.35, 0]) * flying)
         sd = normalize(np.cross(fw, [0, 1.0, 0]))
         uv = np.cross(sd, fw)
         Mw = np.stack([fw, uv, sd], 1)
@@ -505,8 +472,8 @@ class Renderer:
             alb[isg] = np.array([0.02, 0.035, 0.015])
             ao = 0.25 + 0.75 * s ** 0.8
             ao[ismain] = 0.9
-            ambient = np.array([0.13, 0.17, 0.30]) * ao[:, None]
-            moon = MOONC * 0.8 * (np.abs(n @ MOON) * 0.6 + 0.4)[:, None] * ao[:, None]
+            ambient = np.array([0.10, 0.13, 0.24]) * ao[:, None]
+            moon = MOONC * 0.55 * (np.abs(n @ MOON) * 0.6 + 0.4)[:, None] * ao[:, None]
             ndv = np.clip(-(n * d[k]).sum(1), 0, 1)
             moon = moon + MOONC * 0.5 * ((1 - ndv) ** 3 * ao)[:, None]
             gl = np.zeros((len(k), 3))
@@ -517,11 +484,8 @@ class Renderer:
                 gl = gl + lc[None] * (wrap / (1 + (dist / rr) ** 2))[:, None]
             c = alb * (ambient + moon + gl * 3.2) + gl * 0.06
             fog = np.exp(-T[k] * 0.22)[:, None]
-            focus = np.linalg.norm(eye - FPOS)
-            macro = 1 - smooth(0.35, 0.7, focus)
-            c = c * (1 - 0.6 * macro * np.clip((T[k] - focus - 0.06) / 0.25, 0, 1))[:, None]
             c = c * fog + np.array([0.05, 0.06, 0.11]) * (1 - fog)
-            c[isfar] = (np.array([0.05, 0.08, 0.06]) * (0.6 + 0.8 * hash3(np.floor(P[isfar] * 60))[:, None])) * fog[isfar] + np.array([0.05, 0.06, 0.11]) * (1 - fog[isfar])
+            c[isfar] = np.array([0.025, 0.04, 0.035]) * (0.6 + 0.8 * hash3(np.floor(P[isfar] * 60))[:, None])
             col[k] = c
             depth[k] = T[k]
 
@@ -540,38 +504,36 @@ class Renderer:
                 q = ((P - pos) @ Mw) / S
                 _, lab = blend(parts, q, 0.02, labels=True)
                 kind = np.array([parts[i][0] for i in lab])
-                alb = np.full((len(k), 3), 0.16)
+                alb = np.full((len(k), 3), 0.05)
                 pr = kind == "pronotum"
                 rr = np.hypot(q[:, 0] - 0.30, q[:, 2])
-                pc = np.where((rr < 0.05)[:, None], np.array([0.05, 0.03, 0.03]),
+                pc = np.where((rr < 0.05)[:, None], np.array([0.03, 0.02, 0.02]),
                               np.where((rr < 0.11)[:, None], np.array([0.85, 0.30, 0.28]), np.array([0.95, 0.78, 0.30])))
                 alb[pr] = pc[pr]
                 ely = kind == "elytron"
                 edge = np.abs(q[:, 2]) > 0.125
-                alb[ely] = np.where(edge[ely, None], np.array([0.9, 0.78, 0.38]), np.array([0.34, 0.22, 0.13]) * (0.75 + 0.5 * vnoise(q[ely] * 30))[:, None])
-                alb[kind == "belly"] = np.array([0.45, 0.33, 0.18])
+                alb[ely] = np.where(edge[ely, None], np.array([0.7, 0.6, 0.3]), np.array([0.07, 0.055, 0.045]))
+                alb[kind == "belly"] = np.array([0.12, 0.09, 0.07])
                 lam = kind == "lantern"
                 alb[lam] = np.array([0.55, 0.58, 0.32])
                 ndv = np.clip(-(n * d[k]).sum(1), 0, 1)
                 Rf = d[k] + 2 * ndv[:, None] * n
-                fill = normalize(-f + up * 0.6 + r * 0.4)
-                lit = np.array([0.12, 0.14, 0.24]) + MOONC * 0.8 * np.clip(n @ MOON, 0, 1)[:, None] + np.array([0.88, 0.88, 0.95]) * 1.3 * np.clip(n @ fill, 0, 1)[:, None]
+                lit = np.array([0.10, 0.12, 0.22]) + MOONC * 0.7 * np.clip(n @ MOON, 0, 1)[:, None]
                 Ld = lamp_w - P
                 dl = np.linalg.norm(Ld, axis=1)
                 lit = lit + GLOWC * (I * 0.5 * np.clip((n * Ld).sum(1) / (dl + 1e-9) * 0.5 + 0.5, 0, 1) / (1 + (dl / 0.03) ** 2))[:, None]
-                spec = (np.clip(Rf @ MOON, 0, 1) ** 40 * 0.9 + np.clip(Rf @ fill, 0, 1) ** 30 * 0.6 + (1 - ndv) ** 4 * 0.5)[:, None] * MOONC
+                spec = (np.clip(Rf @ MOON, 0, 1) ** 40 * 0.9 + (1 - ndv) ** 4 * 0.35)[:, None] * MOONC
                 gloss = np.isin(kind, ["eye", "elytron", "head"])
                 c = alb * lit + spec * np.where(gloss, 1.0, 0.35)[:, None]
                 c[lam] = c[lam] + GLOWC * (I * 2.6 * (0.6 + 0.4 * ndv[lam]))[:, None]
                 col[k] = c
                 depth[k] = Tf[m]
-                BUG[self.iy[k], self.ix[k]] = True
 
         L = np.zeros((ROWS, COLS, 3)); L[self.iy, self.ix] = col
         Z = np.full((ROWS, COLS), np.inf); Z[self.iy, self.ix] = depth
 
         def splat(P, c, rad_world=0.0):
-            c = np.broadcast_to(c, (len(P), 3))
+            c = np.broadcast_to(np.asarray(c, float), (len(P), 3))
             q = P - eye
             z = q @ f
             ok = z > 0.03
@@ -601,12 +563,12 @@ class Renderer:
                 pick = (self.spark[:, 0] * (len(wpts) - 1)).astype(int)
                 fall = ((a * 0.6 + self.spark[:, 1]) % 1.0)
                 sp = wpts[pick] + np.stack([np.zeros(400), -fall * 0.5, (self.spark[:, 2] - 0.5) * 0.1], 1)
-                splat(sp, GLOWC[None] * (0.8 * (1 - fall) * smooth(0, 1, a) * (1 - smooth(2.8, 3.8, a)))[:, None], 0.0)
-                if a < 3.8:
-                    body = WING_C + np.stack([np.zeros(60), np.linspace(-0.42, 0.30, 60) * WING_S, np.zeros(60)], 1)
-                    lift = smooth(0.3, 3.6, a) ** 1.4
-                    body = (body - WING_C) * (1 - 0.7 * lift) + WING_C + np.array([0.4, 1.8, -3.0]) * lift
-                    splat(body, np.array([0.95, 1.0, 0.7])[None] * 0.9 * smooth(0, 0.6, a) * (1 - smooth(2.8, 3.8, a)), 0.004)
+                splat(sp, GLOWC[None] * (0.8 * (1 - fall) * smooth(0, 1, a) * (1 - smooth(4.0, 6.0, a)))[:, None], 0.0)
+                if a < 6.0:
+                    body = WING_C + np.stack([np.zeros(60), np.linspace(-0.42, 0.25, 60) * WING_S / 0.155 * 1.6, np.zeros(60)], 1)
+                    lift = smooth(0.6, 6.0, a) ** 1.6
+                    body = (body - WING_C) * (1 - 0.65 * lift) + WING_C + np.array([0.35, 1.7, -2.4]) * lift
+                    splat(body, np.array([0.95, 1.0, 0.7])[None] * 0.9 * smooth(0, 0.6, a) * (1 - smooth(4.0, 6.0, a)), 0.004)
         splat(lamp_w[None], GLOWC[None] * 1.1 * I, 0.015 + 0.02 * I)
         if flying > 0.05:
             phase = np.linspace(-1, 1, 90)
@@ -621,12 +583,9 @@ class Renderer:
         lvl = np.clip((np.clip(lum, 0, 1.4) ** 0.6 * (len(RAMP) - 1) + (self.noise - 0.5) * 6).astype(int), 0, len(RAMP) - 1)
         solid = np.isfinite(Z)
         lvl = np.where(solid, np.maximum(lvl, 4), lvl)
-        lvl = np.where(BUG, np.maximum(lvl, 16), lvl)
         chars = RAMP_IDX[lvl]
         faint = (~solid) & (lum < 0.07)
         chars = np.where(faint, np.where(self.noise > 0.6, IDX["."], 0), chars)
-        star = STAR & ~solid
-        chars = np.where(star, np.where(lum > 0.45, IDX["+"], IDX["·"]), chars)
         cols = (L * 1.6).astype(np.float32)
         cols[faint] = np.maximum(cols[faint], 0.04)
         chars[int(955 / CH):] = 0
@@ -634,10 +593,11 @@ class Renderer:
         im = Image.fromarray((glow(to_pixels(chars, cols), 0.9, 5) * 255).astype(np.uint8))
         hud(ImageDraw.Draw(im), t, self.code, [])
         return np.asarray(im)
+
+
 KEYWORDS = {"def", "for", "in", "return", "if", "else", "import", "np", "range", "not", "class", "self"}
 
 def type_code(dr, code, t, y0):
-    """The source code typing itself at the bottom of the screen."""
     left, lines = int(t * 40), []
     for l in code:
         if left <= 0: break
@@ -654,9 +614,8 @@ def type_code(dr, code, t, y0):
         if k == len(lines[first:]) - 1 and int(t * 3) % 2 == 0:
             dr.rectangle([x + 1, y + 2, x + 8, y + 17], fill=(230, 120, 160))
 
-# ================================================================ playback / export
-# Frames are too heavy to render live at 30 fps, so they are pre-rendered on every
-# CPU core and then played back at exactly 30 fps.
+# --- playback / export
+# too slow to draw live, so render everything first on all cores then play it back at 30fps
 _RENDERER, _SIZE = None, None
 
 def _init_worker(size):
