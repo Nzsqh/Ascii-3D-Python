@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terror in the Abyss</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { height: 100vh; max-width: 100vw; aspect-ratio: 9 / 16; display: block; background: #000; }
+  #hint { position: fixed; bottom: 8px; right: 12px; color: #333; font: 11px monospace; }
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<div id="hint">space: pause · click: restart</div>
+<script id="main">
+const W = 720, H = 1280, CW = 6, CH = 11, COLS = 120, ROWS = 90, SH = ROWS * CH, CYC = 500;
+const N = COLS * ROWS, DURATION = 36;
+const RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+const FOGK = 0.05, FOGC = [0.004, 0.016, 0.028];
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const img = ctx.createImageData(W, SH);
+const small = document.createElement("canvas"); small.width = 180; small.height = 248;
+const sctx = small.getContext("2d");
+const tiny = document.createElement("canvas"); tiny.width = 60; tiny.height = 83;
+const tctx = tiny.getContext("2d");
+
+const Z = new Float32Array(N), SR = new Float32Array(N), SG = new Float32Array(N), SB = new Float32Array(N);
+const AR = new Float32Array(N), AG = new Float32Array(N), AB = new Float32Array(N);
+const DX = new Float32Array(N), DY = new Float32Array(N), DZ = new Float32Array(N);
+const NOISE = new Float32Array(N);
+for (let i = 0; i < N; i++) NOISE[i] = hash1(i * 1.37 + 0.5);
+const atlas = buildAtlas();
+
+function buildAtlas() {
+  const c = document.createElement("canvas"); c.width = CW; c.height = CH;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  return [...RAMP].map(ch => {
+    g.clearRect(0, 0, CW, CH);
+    g.fillStyle = "#fff"; g.font = "bold 10px Menlo, Consolas, 'DejaVu Sans Mono', monospace";
+    g.textBaseline = "middle"; g.textAlign = "center"; g.fillText(ch, CW / 2, CH / 2 + 0.5);
+    const d = g.getImageData(0, 0, CW, CH).data, a = new Float32Array(CW * CH);
+    for (let k = 0; k < CW * CH; k++) a[k] = d[k * 4 + 3] / 255;
+    return a;
+  });
+}
+
+function hash1(n) { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); }
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+function smooth(a, b, x) { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+function norm(v) { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function add(a, b, s = 1) { return [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]; }
+
+function subY(t) { return -1.15 * Math.min(t, 17) - 0.6 * smooth(17, 20, t) + 0.15 * Math.sin(t * 0.8); }
+function subPos(t) { return [-7, subY(t), 0]; }
+function depthMeters(t) { return Math.round(3870 - subY(t) * 118); }
+
+function lightsOn(t) {
+  let k = smooth(1.0, 1.6, t);
+  if (t > 15 && t < 19.5) k *= hash1(Math.floor(t * 14)) > 0.32 ? 1 : 0.08;
+  if (t > 29.5 && t < 31) k *= hash1(Math.floor(t * 20) + 3) > 0.45 ? 1 : 0.05;
+  if (t > 33.6 && t < 34.0) k *= 2.4;
+  if (t > 34.3) k *= 0;
+  return k;
+}
+
+function wallX(y, z) { return -14 + 2.6 * vnoise(y * 0.22, z * 0.22) + 0.7 * vnoise(y * 0.8 + 5, z * 0.8) + 0.18 * vnoise(y * 3, z * 3); }
+
+function creature(t) {
+  let pos, F, phase;
+  if (t < 13.5) { pos = [60, subY(t) - 60, -120]; F = [0, 0, 1]; phase = 0; }
+  else if (t < 19) {
+    const s = (t - 13.5) / 5.5;
+    pos = [-70 + 140 * s, subY(t) - 16 - 4 * s, -62]; F = [1, 0, 0.12]; phase = 1;
+  } else {
+    const rise = smooth(25.5, 31, t), lunge = Math.pow(smooth(31.6, 34.6, t), 1.6);
+    pos = [-5, subY(t) - 9 + 5.5 * rise + 1.0 * lunge, -36 + 5 * smooth(19, 31, t) + 19 * lunge];
+    const yaw = 0.18 * Math.sin(t * 0.25) * (1 - lunge), pitch = 0.12 * (1 - rise) - 0.1 * lunge;
+    F = norm([Math.sin(yaw), Math.sin(pitch), Math.cos(yaw)]); phase = 2;
+  }
+  const R = norm(cross([0, 1, 0], F)), U = cross(F, R);
+  const jaw = phase === 2 ? 0.06 + 0.05 * Math.sin(t * 0.7) + 0.62 * smooth(31.4, 33.2, t) : 0.05;
+  return { pos, F, R, U, jaw, phase };
+}
+
+const PARTS = [
+  ["skin", [0, 1.6, -2], [8.5, 6.2, 11]],
+  ["skin", [0, 0.2, 7.5], [5.6, 3.1, 6.2]],
+  ["plate", [4.6, 3.9, 3.5], [3.0, 1.3, 4.6]],
+  ["plate", [-4.6, 3.9, 3.5], [3.0, 1.3, 4.6]],
+  ["mouth", [0, -1.4, 2.5], [5.0, 2.4, 7.5]],
+  ["eye", [6.3, 1.9, 4.2], [1.35, 1.35, 1.35], 0],
+  ["eye", [-6.3, 1.9, 4.2], [1.35, 1.35, 1.35], 0],
+  ["eye", [7.3, 1.6, 0.2], [0.95, 0.95, 0.95], 1],
+  ["eye", [-7.3, 1.6, 0.2], [0.95, 0.95, 0.95], 1],
+  ["eye", [7.2, 1.3, -3.6], [0.7, 0.7, 0.7], 2],
+  ["eye", [-7.2, 1.3, -3.6], [0.7, 0.7, 0.7], 2],
+  ["skin", [0, 0, -16], [7.2, 5.8, 9.5]],
+  ["skin", [0, -2.2, -28.5], [5.8, 4.8, 9.5]],
+  ["skin", [0, -5.2, -40], [4.4, 3.8, 8.5]],
+  ["skin", [0, -8.5, -50], [3.2, 2.8, 7.5]],
+];
+
+const SUBPARTS = [
+  ["hull", [0, 0, 0], [0.62, 0.6, 1.7]],
+  ["hull", [0, 0.58, 0.25], [0.14, 0.38, 0.5]],
+  ["glass", [0, 0.05, -1.5], [0.36, 0.36, 0.36]],
+  ["pod", [0.7, -0.25, 0.15], [0.2, 0.2, 0.9]],
+  ["pod", [-0.7, -0.25, 0.15], [0.2, 0.2, 0.9]],
+  ["hull", [0, 0, 1.75], [0.05, 0.55, 0.28]],
+  ["hull", [0, 0, 1.75], [0.55, 0.05, 0.28]],
+  ["lamp", [0.42, -0.32, -1.45], [0.11, 0.11, 0.08]],
+  ["lamp", [-0.42, -0.32, -1.45], [0.11, 0.11, 0.08]],
+];
+
+function buildEllipsoids(t, C) {
+  const list = [];
+  const sp = subPos(t);
+  const roll = 0.03 * Math.sin(t * 0.9), shakeS = (t > 31 ? 0.06 * Math.sin(t * 40) : 0);
+  const sR = [Math.cos(roll), Math.sin(roll), 0], sU = [-Math.sin(roll), Math.cos(roll), 0], sF = [0, 0, 1];
+  for (const [mat, c, r] of SUBPARTS) {
+    list.push({ mat, c: [sp[0] + c[0] * sR[0] + c[1] * sU[0] + shakeS, sp[1] + c[0] * sR[1] + c[1] * sU[1], sp[2] + c[2]], ax: [sR, sU, sF], r, obj: 0 });
+  }
+  if (C.phase === 0) return list;
+  const { pos, F, R, U, jaw } = C;
+  const jF = add(F.map(v => v * Math.cos(jaw)), U, -Math.sin(jaw)), jU = add(U.map(v => v * Math.cos(jaw)), F, Math.sin(jaw));
+  const hinge = add(add(pos, U, -1.6), F, -3);
+  list.push({ mat: "skin", c: add(add(hinge, jU, -1.3), jF, 9), ax: [R, jU, jF], r: [5.9, 2.0, 9.8], obj: 1 });
+  list.push({ mat: "mouth", c: add(add(hinge, jU, -0.4), jF, 6), ax: [R, jU, jF], r: [4.6, 0.7, 7.5], obj: 1 });
+  for (let i = 0; i < PARTS.length; i++) {
+    const [mat, c, r, eyeIdx] = PARTS[i];
+    const sway = i >= 11 ? (i - 10) * 1.4 * Math.sin(t * 0.6 - i * 0.7) : 0;
+    const p = add(add(add(pos, R, c[0] + sway), U, c[1]), F, c[2]);
+    list.push({ mat, c: p, ax: [R, U, F], r, obj: 1, eye: eyeIdx });
+  }
+  return list;
+}
+
+function prep(list, e) {
+  for (const o of list) {
+    const [a, b, c] = o.ax, v = [e[0] - o.c[0], e[1] - o.c[1], e[2] - o.c[2]];
+    o.o = [(v[0] * a[0] + v[1] * a[1] + v[2] * a[2]) / o.r[0], (v[0] * b[0] + v[1] * b[1] + v[2] * b[2]) / o.r[1], (v[0] * c[0] + v[1] * c[1] + v[2] * c[2]) / o.r[2]];
+    o.oo = o.o[0] * o.o[0] + o.o[1] * o.o[1] + o.o[2] * o.o[2] - 1;
+  }
+}
+
+function camera(t) {
+  const sp = subPos(t);
+  const keys = [
+    [0, [7, 2.5, 11], [0, 0, 0], 50],
+    [4, [4.2, 1.2, 5.8], [0, -0.3, 0], 46],
+    [8, [-1.5, 7, 6.5], [0, -6, -4], 56],
+    [11.5, [3.6, -0.6, -3.6], [0, 0, 0.2], 46],
+    [14.2, [2.2, 1.6, 8.5], [6, -4, -30], 56],
+    [18.5, [-2.8, 0.7, 6.5], [7, -6, -30], 52],
+    [21.5, [1.4, 1.1, 4.6], [3, -6, -30], 46],
+    [25.5, [1.2, 0.9, 3.8], [3, -6, -30], 44],
+    [28.5, [9, -13, 9], [2, -4, -22], 62],
+    [31.4, [4.5, -2.8, 9.5], [3, -3, -18], 56],
+    [33.2, [2.4, 0.4, 5.5], [3, -2.5, -12], 52],
+    [36, [2.2, 0.4, 5.0], [3, -2.5, -10], 52],
+  ];
+  let i = 0; while (i < keys.length - 2 && t > keys[i + 1][0]) i++;
+  const k0 = keys[Math.max(i - 1, 0)], k1 = keys[i], k2 = keys[i + 1], k3 = keys[Math.min(i + 2, keys.length - 1)];
+  const s = Math.min(1, Math.max(0, (t - k1[0]) / (k2[0] - k1[0])));
+  const cr = (a, b, c, d) => { const s2 = s * s, s3 = s2 * s; return 0.5 * (2 * b + (-a + c) * s + (2 * a - 5 * b + 4 * c - d) * s2 + (-a + 3 * b - 3 * c + d) * s3); };
+  const eye = [0, 1, 2].map(j => sp[j] + cr(k0[1][j], k1[1][j], k2[1][j], k3[1][j]));
+  const tgt = [0, 1, 2].map(j => sp[j] + cr(k0[2][j], k1[2][j], k2[2][j], k3[2][j]));
+  const fov = cr(k0[3], k1[3], k2[3], k3[3]);
+  const shake = 0.25 * smooth(31.5, 33, t) * (1 - smooth(34.6, 35.2, t)) + 0.05 * (t > 16.8 && t < 18.2 ? 1 : 0);
+  eye[0] += shake * Math.sin(t * 83); eye[1] += shake * Math.sin(t * 71 + 1) + 0.04 * Math.sin(t * 0.7);
+  const f = norm([tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]]);
+  const r = norm(cross(f, [0, 1, 0])), u = cross(r, f);
+  return { e: eye, f, r, u, F: (SH / 2) / Math.tan(fov * Math.PI / 360) };
+}
+
+function spotLights(t, C) {
+  const sp = subPos(t), k = lightsOn(t);
+  const dir = norm([0.05, -0.32, -1]);
+  const L = [];
+  for (const sx of [0.42, -0.42]) L.push({ p: [sp[0] + sx, sp[1] - 0.32, sp[2] - 1.5], d: dir, i: 2.6 * k, cos: 0.9, col: [0.85, 0.95, 1.0] });
+  return L;
+}
+
+function pointLights(t, C) {
+  const L = [];
+  const sp = subPos(t);
+  L.push({ p: [sp[0], sp[1] + 1.2, sp[2] + 0.6], i: 0.25, r: 2.2, col: [1.0, 0.25, 0.15] * 0 || [1.0, 0.3, 0.2] });
+  if (C.phase === 2) {
+    const lure = lurePos(t, C), on = smooth(24.2, 25.2, t) * (0.8 + 0.2 * Math.sin(t * 3));
+    if (on > 0) L.push({ p: lure, i: 3.5 * on, r: 9, col: [0.3, 0.95, 0.85] });
+    const eo = eyeOpen(t, 0);
+    if (eo > 0) for (const sd of [1, -1]) L.push({ p: add(add(add(C.pos, C.R, 7.8 * sd), C.U, 1.9), C.F, 4.6), i: 1.2 * eo, r: 5, col: [1.0, 0.6, 0.15] });
+  }
+  return L;
+}
+
+function eyeOpen(t, idx) { return smooth(20.8 + idx * 0.9, 22.8 + idx * 0.9, t); }
+function lurePos(t, C) {
+  return add(add(add(C.pos, C.U, 11.5 + 0.5 * Math.sin(t * 0.9)), C.F, 13 + 0.6 * Math.sin(t * 0.6)), C.R, 0.8 * Math.sin(t * 0.5));
+}
+
+let CAM;
+function shadeSurface(P, n, D, mat, o, t, SP, PL, local) {
+  const vx = -D[0], vy = -D[1], vz = -D[2];
+  const ndv = Math.max(0, n[0] * vx + n[1] * vy + n[2] * vz);
+  let lr = 0, lg = 0, lb = 0, sr = 0, sg = 0, sb = 0;
+  for (const L of SP) {
+    if (L.i <= 0) continue;
+    const lx = L.p[0] - P[0], ly = L.p[1] - P[1], lz = L.p[2] - P[2], dl = Math.hypot(lx, ly, lz);
+    const cs = -(lx * L.d[0] + ly * L.d[1] + lz * L.d[2]) / dl;
+    const cone = smooth(L.cos - 0.05, L.cos + 0.02, cs);
+    if (cone <= 0) continue;
+    const att = L.i * cone * Math.exp(-dl * 0.045) / (1 + (dl / 14) ** 2);
+    const nd = Math.max(0, (n[0] * lx + n[1] * ly + n[2] * lz) / dl);
+    lr += L.col[0] * att * nd; lg += L.col[1] * att * nd; lb += L.col[2] * att * nd;
+    const hx = lx / dl + vx, hy = ly / dl + vy, hz = lz / dl + vz, hl = Math.hypot(hx, hy, hz);
+    const sp = Math.pow(Math.max(0, (n[0] * hx + n[1] * hy + n[2] * hz) / hl), 40) * att;
+    sr += sp; sg += sp; sb += sp;
+  }
+  for (const L of PL) {
+    const lx = L.p[0] - P[0], ly = L.p[1] - P[1], lz = L.p[2] - P[2], dl = Math.hypot(lx, ly, lz);
+    const att = L.i / (1 + (dl / L.r) ** 2);
+    const nd = Math.max(0, (n[0] * lx + n[1] * ly + n[2] * lz) / dl) * 0.8 + 0.2;
+    lr += L.col[0] * att * nd; lg += L.col[1] * att * nd; lb += L.col[2] * att * nd;
+  }
+  const amb = 0.012 + 0.03 * Math.max(0, n[1]) * Math.exp(-(t) * 0.08);
+  const fillk = Math.max(0, n[0] * -CAM.f[0] * 0.5 + n[1] * 0.6 + n[2] * -CAM.f[2] * 0.5);
+  let alb, em = [0, 0, 0];
+  if (mat === "hull") { const stripe = Math.abs(local[1]) < 0.12 ? 0.25 : 1; alb = [0.9 * stripe, 0.55 * stripe, 0.12 * stripe]; }
+  else if (mat === "pod") alb = [0.25, 0.27, 0.3];
+  else if (mat === "glass") { alb = [0.05, 0.08, 0.1]; em = [0.15, 0.35, 0.45]; }
+  else if (mat === "lamp") { const k = lightsOn(t); alb = [0.2, 0.2, 0.2]; em = [2.5 * k, 2.6 * k, 2.8 * k]; }
+  else if (mat === "mouth") { alb = [0.35, 0.05, 0.06]; em = [0.25 * smooth(32, 33.5, t), 0.04, 0.02]; }
+  else if (mat === "eye") {
+    const eo = eyeOpen(t, o.eye), slit = Math.abs(local[2]) < 0.18 && local[0] * Math.sign(o.c[0] - CAM.e[0]) !== 0;
+    const lid = local[1] > 0.85 - 1.7 * eo || local[1] < -0.85 + 1.7 * eo ? 0 : 1;
+    alb = [0.1, 0.08, 0.06];
+    if (lid) em = slit ? [0.15 * eo, 0.03, 0] : [2.2 * eo, 1.1 * eo, 0.15 * eo];
+  } else {
+    const plate = mat === "plate" ? 1 : 0;
+    const ridge = Math.abs(Math.sin(local[2] * 9 + local[0] * 2)) < 0.12 ? 0.45 : 1;
+    const scar = vnoise(local[0] * 6 + local[2] * 3, local[1] * 6) > 0.72 ? 1.5 : 1;
+    const g = (0.6 + 0.5 * vnoise(local[0] * 14, local[2] * 14 + local[1] * 5)) * ridge * scar;
+    alb = [(0.2 + 0.18 * plate) * g, (0.21 + 0.16 * plate) * g, (0.22 + 0.12 * plate) * g];
+  }
+  const rim = Math.pow(1 - ndv, 3) * (o.obj === 0 ? 0.18 : 0.04);
+  const fill = o.obj === 0 ? 0.22 * fillk : 0;
+  return [alb[0] * (lr + amb + fill) + sr * 0.6 + rim * 0.3 + em[0],
+          alb[1] * (lg + amb + fill) + sg * 0.6 + rim * 0.7 + em[1],
+          alb[2] * (lb + amb + fill * 1.2) + sb * 0.6 + rim * 1.0 + em[2]];
+}
+
+function scene(t) {
+  const C = creature(t);
+  CAM = camera(t);
+  const { e, f, r, u, F } = CAM;
+  const list = buildEllipsoids(t, C);
+  prep(list, e);
+  const SP = spotLights(t, C), PL = pointLights(t, C);
+  const depthDark = Math.exp(-t * 0.07);
+  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+    const k = cy * COLS + cx;
+    const sx = (cx + 0.5) * CW - W / 2, sy = CYC - (cy + 0.5) * CH;
+    let dx = f[0] + (r[0] * sx + u[0] * sy) / F, dy = f[1] + (r[1] * sx + u[1] * sy) / F, dz = f[2] + (r[2] * sx + u[2] * sy) / F;
+    const dl = Math.hypot(dx, dy, dz); dx /= dl; dy /= dl; dz /= dl;
+    DX[k] = dx; DY[k] = dy; DZ[k] = dz;
+    AR[k] = AG[k] = AB[k] = 0;
+    let best = Infinity, hit = null;
+    for (const o of list) {
+      const [a, b, c] = o.ax;
+      const d0 = (dx * a[0] + dy * a[1] + dz * a[2]) / o.r[0], d1 = (dx * b[0] + dy * b[1] + dz * b[2]) / o.r[1], d2 = (dx * c[0] + dy * c[1] + dz * c[2]) / o.r[2];
+      const A = d0 * d0 + d1 * d1 + d2 * d2, B = o.o[0] * d0 + o.o[1] * d1 + o.o[2] * d2;
+      const disc = B * B - A * o.oo;
+      if (disc < 0 || o.oo < 0) continue;
+      const tt = (-B - Math.sqrt(disc)) / A;
+      if (tt > 0.05 && tt < best) { best = tt; hit = o; }
+    }
+    let wt = Infinity;
+    if (dx < -0.02) {
+      let tw = (-12 - e[0]) / dx;
+      for (let it = 0; it < 5; it++) tw = (wallX(e[1] + dy * tw, e[2] + dz * tw) - e[0]) / dx;
+      if (tw > 0 && tw < 80) wt = tw;
+    }
+    let col, T = Infinity;
+    const bg = [FOGC[0] * (1 + 2 * depthDark) * (0.7 + 0.6 * Math.max(dy, 0)), FOGC[1] * (1 + 2 * depthDark) * (0.7 + 0.6 * Math.max(dy, 0)), FOGC[2] * (1 + 2 * depthDark) * (0.75 + 0.6 * Math.max(dy, 0))];
+    if (hit && best < wt) {
+      T = best;
+      const P = [e[0] + dx * T, e[1] + dy * T, e[2] + dz * T];
+      const [a, b, c] = hit.ax, q = [P[0] - hit.c[0], P[1] - hit.c[1], P[2] - hit.c[2]];
+      const l0 = (q[0] * a[0] + q[1] * a[1] + q[2] * a[2]) / hit.r[0], l1 = (q[0] * b[0] + q[1] * b[1] + q[2] * b[2]) / hit.r[1], l2 = (q[0] * c[0] + q[1] * c[1] + q[2] * c[2]) / hit.r[2];
+      const n0 = l0 / hit.r[0], n1 = l1 / hit.r[1], n2 = l2 / hit.r[2];
+      let n = norm([a[0] * n0 + b[0] * n1 + c[0] * n2, a[1] * n0 + b[1] * n1 + c[1] * n2, a[2] * n0 + b[2] * n1 + c[2] * n2]);
+      if (hit.obj === 1) { const bump = (vnoise(l0 * 18, l2 * 18 + l1 * 7) - 0.5) * 0.5; n = norm([n[0] + bump * a[0], n[1] + bump * 0.5, n[2] + bump * c[2]]); }
+      col = shadeSurface(P, n, [dx, dy, dz], hit.mat, hit, t, SP, PL, [l0, l1, l2]);
+    } else if (wt < Infinity) {
+      T = wt;
+      const P = [e[0] + dx * T, e[1] + dy * T, e[2] + dz * T];
+      const ee = 0.15, gy = (wallX(P[1] + ee, P[2]) - wallX(P[1] - ee, P[2])) / (2 * ee), gz = (wallX(P[1], P[2] + ee) - wallX(P[1], P[2] - ee)) / (2 * ee);
+      const n = norm([1, -gy, -gz]);
+      const crev = vnoise(P[1] * 1.6, P[2] * 1.6);
+      const fake = { obj: 2, c: P };
+      col = shadeSurface(P, n, [dx, dy, dz], "rock", fake, t, SP, PL, [P[1] * 0.3, P[0], P[2] * 0.3]);
+      const g = crev < 0.25 ? 0.4 : 1; col = [col[0] * g * 1.1, col[1] * g, col[2] * g * 0.9];
+    } else col = bg;
+    if (T < Infinity) {
+      const fog = Math.exp(-FOGK * T);
+      col = [col[0] * fog + bg[0] * (1 - fog), col[1] * fog + bg[1] * (1 - fog), col[2] * fog + bg[2] * (1 - fog)];
+    }
+    let vr = 0, vg = 0, vb = 0;
+    const tm = Math.min(T, 40), steps = 10;
+    for (let s = 0; s < steps; s++) {
+      const ts = (s + hash1(k + s * 7.1) * 0.9) / steps * tm;
+      const px = e[0] + dx * ts, py = e[1] + dy * ts, pz = e[2] + dz * ts;
+      const ab = Math.exp(-FOGK * ts) * tm / steps;
+      for (const L of SP) {
+        if (L.i <= 0) continue;
+        const lx = px - L.p[0], ly = py - L.p[1], lz = pz - L.p[2], dl = Math.hypot(lx, ly, lz);
+        const cs = (lx * L.d[0] + ly * L.d[1] + lz * L.d[2]) / dl;
+        if (cs < L.cos - 0.05) continue;
+        const g = L.i * smooth(L.cos - 0.05, L.cos + 0.03, cs) * Math.exp(-dl * 0.08) / (1 + dl * 0.15) * ab * 0.05;
+        vr += L.col[0] * g; vg += L.col[1] * g; vb += L.col[2] * g;
+      }
+      for (const L of PL) {
+        const lx = px - L.p[0], ly = py - L.p[1], lz = pz - L.p[2], d2 = lx * lx + ly * ly + lz * lz;
+        const g = L.i * 0.02 / (1 + d2 / (L.r * L.r * 0.15)) * ab;
+        vr += L.col[0] * g; vg += L.col[1] * g; vb += L.col[2] * g;
+      }
+    }
+    SR[k] = col[0] + vr; SG[k] = col[1] + vg; SB[k] = col[2] + vb;
+    Z[k] = T < Infinity ? T * (dx * f[0] + dy * f[1] + dz * f[2]) : Infinity;
+  }
+  return { C, SP, PL };
+}
+
+function splatAdd(x, y, z, rad, cr, cg, cb, fogged = true) {
+  const dx = x - CAM.e[0], dy = y - CAM.e[1], dz = z - CAM.e[2];
+  const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+  if (zc < 0.15) return;
+  if (fogged) { const fo = Math.exp(-FOGK * zc); cr *= fo; cg *= fo; cb *= fo; }
+  const px = W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc;
+  const py = CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc;
+  const rc = Math.min(4, Math.max(0.55, rad * CAM.F / zc / CW));
+  const span = Math.ceil(rc * 1.6), fx = px / CW, fy = py / CH, ix = Math.floor(fx), iy = Math.floor(fy);
+  for (let oy = -span; oy <= span; oy++) {
+    const cy = iy + oy; if (cy < 0 || cy >= ROWS) continue;
+    for (let ox = -span; ox <= span; ox++) {
+      const cx = ix + ox; if (cx < 0 || cx >= COLS) continue;
+      const ddx = cx + 0.5 - fx, ddy = (cy + 0.5 - fy) * CH / CW;
+      const w = Math.exp(-(ddx * ddx + ddy * ddy) / (2 * rc * rc));
+      if (w < 0.05) continue;
+      const k = cy * COLS + cx;
+      if (zc > Z[k] + 0.1) continue;
+      AR[k] += cr * w; AG[k] += cg * w; AB[k] += cb * w;
+    }
+  }
+}
+function splatSolid(x, y, z, sp, cr, cg, cb) {
+  const dx = x - CAM.e[0], dy = y - CAM.e[1], dz = z - CAM.e[2];
+  const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+  if (zc < 0.15) return;
+  const fo = Math.exp(-FOGK * zc);
+  cr = cr * fo + FOGC[0] * (1 - fo); cg = cg * fo + FOGC[1] * (1 - fo); cb = cb * fo + FOGC[2] * (1 - fo);
+  const px = W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc;
+  const py = CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc;
+  const rp = Math.max(0.5 * CW, sp * CAM.F / zc * 0.6);
+  const x0 = Math.max(0, Math.floor((px - rp) / CW)), x1 = Math.min(COLS - 1, Math.floor((px + rp) / CW));
+  const y0 = Math.max(0, Math.floor((py - rp) / CH)), y1 = Math.min(ROWS - 1, Math.floor((py + rp) / CH));
+  for (let cy = y0; cy <= y1; cy++) for (let cx = x0; cx <= x1; cx++) {
+    const k = cy * COLS + cx;
+    if (zc < Z[k]) { Z[k] = zc; SR[k] = cr; SG[k] = cg; SB[k] = cb; }
+  }
+}
+
+function lightAt(x, y, z, SP, PL) {
+  let r = 0, g = 0, b = 0;
+  for (const L of SP) {
+    if (L.i <= 0) continue;
+    const lx = x - L.p[0], ly = y - L.p[1], lz = z - L.p[2], dl = Math.hypot(lx, ly, lz);
+    const cs = (lx * L.d[0] + ly * L.d[1] + lz * L.d[2]) / dl;
+    const a = L.i * smooth(L.cos - 0.05, L.cos + 0.03, cs) * Math.exp(-dl * 0.06) / (1 + dl * 0.2);
+    r += L.col[0] * a; g += L.col[1] * a; b += L.col[2] * a;
+  }
+  for (const L of PL) {
+    const lx = x - L.p[0], ly = y - L.p[1], lz = z - L.p[2];
+    const a = L.i / (1 + (lx * lx + ly * ly + lz * lz) / (L.r * L.r));
+    r += L.col[0] * a; g += L.col[1] * a; b += L.col[2] * a;
+  }
+  return [r, g, b];
+}
+
+const SNOW = [], CRITTERS = [], PHOTO = [], BUBBLES = [], DEBRIS = [];
+for (let i = 0; i < 2600; i++) SNOW.push([hash1(i + 0.1), hash1(i + 0.2), hash1(i + 0.3), hash1(i + 0.4)]);
+for (let i = 0; i < 60; i++) CRITTERS.push([(hash1(i + 5.1) - 0.5) * 120, (hash1(i + 5.2) - 0.5) * 60, -30 - 60 * hash1(i + 5.3), hash1(i + 5.4)]);
+for (let i = 0; i < 520; i++) {
+  const seg = hash1(i + 6.1), side = hash1(i + 6.2) > 0.5 ? 1 : -1, row = Math.floor(hash1(i + 6.3) * 3);
+  PHOTO.push([seg, side, row, hash1(i + 6.4)]);
+}
+for (let i = 0; i < 160; i++) BUBBLES.push([hash1(i + 7.1), hash1(i + 7.2), hash1(i + 7.3)]);
+for (let i = 0; i < 1800; i++) DEBRIS.push([hash1(i + 8.1) * 6.283, hash1(i + 8.2) * 2 - 1, hash1(i + 8.3), hash1(i + 8.4)]);
+
+function teeth(t, C, SP, PL) {
+  const { pos, F, R, U, jaw } = C;
+  const jF = add(F.map(v => v * Math.cos(jaw)), U, -Math.sin(jaw)), jU = add(U.map(v => v * Math.cos(jaw)), F, Math.sin(jaw));
+  const hinge = add(add(pos, U, -1.6), F, -3);
+  for (let i = 0; i < 46; i++) {
+    const upper = i < 24, j = upper ? i : i - 24, n = upper ? 24 : 22;
+    const ph = (j / (n - 1) - 0.5) * 2.5;
+    const len = (1.3 + 1.6 * Math.cos(ph * 0.6) ** 2) * (0.8 + 0.4 * hash1(i + 0.7));
+    let base, dir;
+    if (upper) {
+      base = add(add(add(pos, R, 5.1 * Math.sin(ph)), U, -1.0), F, 7.5 + 5.6 * Math.cos(ph));
+      dir = norm(add(add(U.map(v => -v), F, 0.25), R, 0.1 * Math.sin(ph)));
+    } else {
+      const lx = 5.3 * Math.sin(ph), lz = 9 + 8.6 * Math.cos(ph) - 1.2;
+      base = add(add(add(hinge, R, lx), jU, -0.2), jF, lz);
+      dir = norm(add(jU, jF, -0.2));
+    }
+    const lt = lightAt(base[0], base[1], base[2], SP, PL);
+    for (let k = 0; k < 9; k++) {
+      const q = k / 8, p = add(base, dir, len * q);
+      const g = 0.25 + 1.4 * Math.max(lt[0], lt[1], lt[2]);
+      splatSolid(p[0], p[1], p[2], 0.32 * (1 - q) + 0.06, 0.85 * g, 0.85 * g, 0.78 * g);
+    }
+  }
+}
+
+function barbels(t, C, SP, PL) {
+  const { pos, F, R, U, jaw } = C;
+  const jF = add(F.map(v => v * Math.cos(jaw)), U, -Math.sin(jaw)), jU = add(U.map(v => v * Math.cos(jaw)), F, Math.sin(jaw));
+  const hinge = add(add(pos, U, -1.6), F, -3);
+  for (let b = 0; b < 10; b++) {
+    const sd = b % 2 ? 1 : -1, off = (Math.floor(b / 2)) * 1.6;
+    let p = add(add(add(hinge, R, sd * (1.5 + off * 0.7)), jU, -3.0), jF, 12 - off * 1.5);
+    for (let k = 0; k < 40; k++) {
+      const q = k / 39;
+      const sw = Math.sin(t * 1.3 + b + q * 5) * 0.35, sw2 = Math.cos(t * 0.9 + b * 2 + q * 4) * 0.3;
+      p = add(add(add(p, U, -0.45), R, sw * 0.4 + sd * 0.12), F, sw2 * 0.4 - 0.15);
+      const lt = lightAt(p[0], p[1], p[2], SP, PL);
+      const g = 0.06 + 1.3 * Math.max(lt[0], lt[1], lt[2]);
+      splatSolid(p[0], p[1], p[2], 0.5 * (1 - q) + 0.12, 0.3 * g, 0.28 * g, 0.3 * g);
+      if (k > 34) splatAdd(p[0], p[1], p[2], 0.25, 0.1 * smooth(25, 27, t), 0.6 * smooth(25, 27, t), 0.55 * smooth(25, 27, t));
+    }
+  }
+}
+
+function lure(t, C, SP, PL) {
+  const { pos, F, U, R } = C;
+  const base = add(add(pos, U, 7.2), F, -1.5), end = lurePos(t, C);
+  const mid = add(add(base, U, 6.5), F, 5);
+  for (let k = 0; k <= 50; k++) {
+    const q = k / 50, m = 1 - q;
+    const p = [m * m * base[0] + 2 * m * q * mid[0] + q * q * end[0], m * m * base[1] + 2 * m * q * mid[1] + q * q * end[1], m * m * base[2] + 2 * m * q * mid[2] + q * q * end[2]];
+    const lt = lightAt(p[0], p[1], p[2], SP, PL);
+    const g = 0.05 + 0.9 * Math.max(lt[0], lt[1], lt[2]);
+    splatSolid(p[0], p[1], p[2], 0.55 * (1 - q) + 0.2, 0.32 * g, 0.3 * g, 0.3 * g);
+  }
+  const on = smooth(24.2, 25.2, t) * (0.85 + 0.15 * Math.sin(t * 3));
+  if (on > 0) { splatAdd(end[0], end[1], end[2], 1.4, 0.3 * on * 2.5, 0.95 * on * 2.5, 0.85 * on * 2.5); splatAdd(end[0], end[1], end[2], 3.5, 0.05 * on, 0.25 * on, 0.22 * on); }
+}
+
+function photophores(t, C) {
+  const { pos, F, R, U } = C;
+  for (const p of PHOTO) {
+    const [seg, sd, row, rnd] = p;
+    const z = 6 - seg * 58, segI = Math.min(4, Math.floor(seg * 5));
+    const rx = [8.0, 8.1, 7.0, 5.6, 4.2][segI], yy = [-1.2, 0.2, -2.0, -5.0, -8.3][segI] + (row - 1) * 1.6;
+    const sway = seg > 0.25 ? (seg * 5) * 1.4 * Math.sin(t * 0.6 - seg * 7) * 0.5 : 0;
+    const w = add(add(add(pos, R, sd * rx * (0.9 - row * 0.08) + sway), U, yy), F, z);
+    const ign = smooth(26 + seg * 3.5, 26.6 + seg * 3.5, t) * (0.6 + 0.4 * Math.sin(t * 2 + rnd * 20));
+    if (ign <= 0) continue;
+    splatAdd(w[0], w[1], w[2], 0.35, 0.15 * ign, 0.8 * ign, 0.75 * ign);
+  }
+}
+
+function particles(t, S) {
+  const { C, SP, PL } = S;
+  const e = CAM.e, BOX = 26;
+  const turb = smooth(16.8, 17.3, t) * (1 - smooth(18, 19.5, t)) + smooth(32, 33, t);
+  for (const s of SNOW) {
+    let x = ((s[0] * BOX - e[0] - t * 0.12) % BOX + BOX) % BOX + e[0] - BOX / 2;
+    let y = ((s[1] * BOX - e[1] - t * 0.25) % BOX + BOX) % BOX + e[1] - BOX / 2;
+    let z = ((s[2] * BOX - e[2]) % BOX + BOX) % BOX + e[2] - BOX / 2;
+    if (turb > 0) { x += turb * Math.sin(t * 3 + s[3] * 20) * 0.6; z += turb * (t - 31) * 0.5 * (t > 31 ? 1 : 0); }
+    const lt = lightAt(x, y, z, SP, PL);
+    const g = 0.012 + 0.25 * Math.max(lt[0], lt[1], lt[2]);
+    if (g < 0.014 && s[3] < 0.6) continue;
+    splatAdd(x, y, z, 0, (0.4 + lt[0] * 0.3) * g, (0.6 + lt[1] * 0.3) * g, (0.75 + lt[2] * 0.3) * g);
+  }
+  for (const c of CRITTERS) {
+    const blink = Math.max(0, Math.sin(t * (0.6 + c[3]) + c[3] * 40)) ** 6;
+    const y = c[1] + subY(t) * 0.6;
+    const fear = 1 - smooth(19, 23, t);
+    splatAdd(c[0] + Math.sin(t * 0.2 + c[3] * 9) * 2, y, c[2], 0.3, 0.1 * blink * fear, 0.5 * blink * fear, 0.6 * blink * fear, false);
+  }
+  const sp = subPos(t);
+  for (const b of BUBBLES) {
+    const life = (t * 0.6 + b[0]) % 1;
+    const x = sp[0] + (b[1] - 0.5) * 0.4 + Math.sin(t * 3 + b[2] * 9) * 0.1 * life, y = sp[1] + life * 3.5, z = sp[2] + 1.9 + b[2] * 0.4 + life * 0.6;
+    const lt = lightAt(x, y, z, SP, PL);
+    splatAdd(x, y, z, 0.04, 0.15 + lt[0] * 0.3, 0.2 + lt[1] * 0.3, 0.25 + lt[2] * 0.3);
+  }
+  for (let ping = 13; ping < 34; ping += 2.6) {
+    const a = t - ping; if (a < 0 || a > 2.4) continue;
+    const R0 = a * 14, I = (1 - a / 2.4) * 0.09;
+    for (let i = 0; i < 90; i++) {
+      const th = i / 90 * 6.283;
+      splatAdd(sp[0] + Math.cos(th) * R0, sp[1] - 0.5, sp[2] + Math.sin(th) * R0, 0.2, 0.15 * I, 0.9 * I, 0.6 * I, false);
+    }
+  }
+  if (C.phase === 2) {
+    teeth(t, C, SP, PL); barbels(t, C, SP, PL); lure(t, C, SP, PL); photophores(t, C);
+    for (let i = 0; i < 3; i++) for (const sd of [1, -1]) {
+      const eo = eyeOpen(t, i);
+      if (eo <= 0) continue;
+      const P = PARTS[5 + i * 2][1];
+      const w = add(add(add(C.pos, C.R, sd * (Math.abs(P[0]) + 0.9)), C.U, P[1]), C.F, P[2] + 0.4);
+      splatAdd(w[0], w[1], w[2], 2.0 - i * 0.4, 0.5 * eo, 0.22 * eo, 0.03 * eo);
+    }
+  }
+  const tb = t - 32.6;
+  if (tb > 0 && tb < 3) {
+    const c = add(C.pos, C.F, 14);
+    for (const d of DEBRIS) {
+      const rr = tb * (6 + 10 * d[2]), th = d[0], yy = d[1] * rr * 0.4;
+      const x = c[0] + Math.cos(th) * rr, z = c[2] + Math.sin(th) * rr * 0.6 + rr * 0.5;
+      const g = (1 - tb / 3) * 0.12;
+      splatAdd(x, c[1] + yy, z, 0.05, 0.45 * g, 0.7 * g, 0.85 * g);
+    }
+  }
+}
+
+function drawHUD(t) {
+  const dep = depthMeters(t);
+  ctx.font = "12px Menlo, Consolas, monospace"; ctx.textBaseline = "top"; ctx.textAlign = "left";
+  const glitch = (t > 15 && t < 19.5 && hash1(Math.floor(t * 14)) < 0.32) || (t > 29.5 && t < 31 && hash1(Math.floor(t * 20) + 3) < 0.45);
+  const base = glitch ? "#3a6c74" : "#7fb9c2";
+  const lines = [
+    ["DSV ABYSS-7", "#a8dbe2"],
+    [`depth     ${dep.toLocaleString("en-US")} m`, base],
+    [`pressure  ${Math.round(dep / 10.06)} atm`, base],
+    [`temp      ${(2.4 - (dep - 3870) / 4000).toFixed(1)} °C`, base],
+    [`lights    ${lightsOn(t) > 0.5 ? "ON" : t > 34.3 ? "FAIL" : "UNSTABLE"}`, lightsOn(t) > 0.5 ? base : "#e26a5a"],
+    [`hull      ${t < 31 ? "nominal" : "STRESS " + Math.min(99, Math.round(60 + (t - 31) * 12)) + "%"}`, t < 31 ? base : "#e26a5a"],
+  ];
+  if (t > 34.6) lines.length = 1;
+  lines.forEach(([s, c], i) => { ctx.fillStyle = c; ctx.fillText(glitch && i === 1 ? s.replace(/\d/g, d => (hash1(d * t) * 10 | 0)) : s, 14, 14 + i * 16); });
+  const cx = 640, cy = 76, R = 52;
+  ctx.strokeStyle = "rgba(90,200,190,0.35)"; ctx.lineWidth = 1;
+  for (const rr of [R, R * 0.66, R * 0.33]) { ctx.beginPath(); ctx.arc(cx, cy, rr, 0, 6.283); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(cx - R, cy); ctx.lineTo(cx + R, cy); ctx.moveTo(cx, cy - R); ctx.lineTo(cx, cy + R); ctx.stroke();
+  if (t < 34.6) {
+    const sw = t * 2.4;
+    ctx.strokeStyle = "rgba(120,255,220,0.7)"; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(sw) * R, cy + Math.sin(sw) * R); ctx.stroke();
+    for (let i = 0; i < 6; i++) {
+      const a = hash1(i + 11) * 6.283, d = R * (0.4 + 0.5 * hash1(i + 12));
+      const fade = Math.max(0, 1 - (((sw - a) % 6.283) + 6.283) % 6.283 / 3);
+      ctx.fillStyle = `rgba(120,255,220,${0.6 * fade})`; ctx.fillRect(cx + Math.cos(a) * d - 1, cy + Math.sin(a) * d - 1, 3, 3);
+    }
+    if (t > 13.5) {
+      const grow = smooth(13.5, 30, t), a = -1.6 + 0.3 * Math.sin(t * 0.2), d = R * (0.85 - 0.6 * smooth(20, 34, t));
+      const fade = 0.4 + 0.6 * Math.max(0, 1 - (((sw - a) % 6.283) + 6.283) % 6.283 / 4);
+      ctx.fillStyle = t > 29 ? `rgba(255,90,70,${fade})` : `rgba(255,190,90,${fade})`;
+      ctx.beginPath(); ctx.ellipse(cx + Math.cos(a) * d, cy + Math.sin(a) * d, 3 + 22 * grow, 2 + 12 * grow, a, 0, 6.283); ctx.fill();
+    }
+  }
+  ctx.fillStyle = "#5c8c92"; ctx.textAlign = "center"; ctx.fillText("SONAR", cx, cy + R + 6);
+  ctx.textAlign = "center"; ctx.font = "bold 13px Menlo, Consolas, monospace";
+  const alerts = [[13.6, 18.5, "SONAR CONTACT · BEARING 274", "#e0b45c"], [18.5, 24, "MASS UNKNOWN · EST. LENGTH 300+ m", "#e0b45c"],
+                  [24, 29.5, "CONTACT CLOSING · 40 m", "#e0b45c"], [29.5, 34.3, "PROXIMITY ALERT", "#ff5a46"], [34.3, 36, "SIGNAL LOST", "#ff5a46"]];
+  for (const [a, b, s, c] of alerts) {
+    if (t < a || t > b) continue;
+    if ((c === "#ff5a46") && Math.floor(t * 4) % 2) continue;
+    ctx.fillStyle = c; ctx.fillText(s, W / 2, 158);
+  }
+  ctx.textAlign = "left";
+}
+
+const CODE = (() => {
+  const src = document.getElementById("main").textContent;
+  return src.slice(src.indexOf("function creature")).split("\n").map(l => l.replace(/\s+$/, ""));
+})();
+const KW = new Set(["function", "const", "let", "return", "for", "if", "else", "of", "new", "Math", "continue"]);
+function drawPanel(t, fps) {
+  const top = SH + 14;
+  ctx.fillStyle = "#040507"; ctx.fillRect(0, SH, W, H - SH);
+  ctx.font = "13px Menlo, Consolas, monospace"; ctx.textBaseline = "top";
+  ctx.fillStyle = "#aeacb6"; ctx.fillText("Nzsqh.html", 10, top);
+  ctx.fillStyle = "#6c6a76"; ctx.textAlign = "right"; ctx.fillText(`running · ${fps} fps`, W - 10, top); ctx.textAlign = "left";
+  ctx.fillStyle = "#24232c"; ctx.fillRect(0, top + 22, W, 1);
+  let left = Math.floor(t * 46); const lines = [];
+  for (const l of CODE) { if (left <= 0) break; lines.push(l.slice(0, left)); left -= l.length + 1; }
+  const first = Math.max(0, lines.length - 9);
+  ctx.font = "14px Menlo, Consolas, monospace";
+  const vis = lines.slice(first);
+  vis.forEach((l, i) => {
+    const y = top + 32 + i * 24;
+    ctx.fillStyle = "#43414d"; ctx.fillText(String(first + i + 1).padStart(3), 8, y);
+    let x = 46;
+    for (const w of l.split(/(\W)/)) {
+      if (!w) continue;
+      ctx.fillStyle = KW.has(w) ? "#5fd0c8" : /^\d/.test(w) ? "#8fa8e8" : w === '"' ? "#e8c878" : "#a9a7b4";
+      ctx.fillText(w, x, y); x += ctx.measureText(w).width;
+    }
+    if (i === vis.length - 1 && Math.floor(t * 3) % 2 === 0) { ctx.fillStyle = "#5fd0c8"; ctx.fillRect(x + 2, y + 1, 8, 16); }
+  });
+}
+
+function render(t, fps) {
+  const S = scene(t);
+  particles(t, S);
+  let flash = 0;
+  if (t > 33.6 && t < 34.0) flash = 0.35 * (1 - (t - 33.6) / 0.4);
+  const fade = smooth(0, 1.5, t) * (1 - smooth(34.5, 34.9, t));
+  const eyesOnly = t > 34.9;
+  let srcIdx = null;
+  const tb = t - 32.6;
+  if (tb > 0 && tb < 1.0) {
+    const wr = tb * 120, amp = 2.5 * (1 - tb);
+    srcIdx = new Int32Array(N);
+    for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+      const ddx = cx - COLS / 2, ddy = (cy - ROWS * 0.55) * CH / CW, rr = Math.hypot(ddx, ddy) + 1e-6;
+      const push = amp * Math.exp(-(((rr - wr) / 6) ** 2));
+      srcIdx[cy * COLS + cx] = Math.min(ROWS - 1, Math.max(0, Math.round(cy - ddy / rr * push * CW / CH))) * COLS + Math.min(COLS - 1, Math.max(0, Math.round(cx - ddx / rr * push)));
+    }
+  }
+  if (t > 16.8 && t < 18.5 || t > 29.5 && t < 31 && lightsOn(t) < 0.2) {
+    srcIdx = srcIdx || Int32Array.from({ length: N }, (_, i) => i);
+    for (let cy = 0; cy < ROWS; cy++) {
+      if (hash1(cy * 3.3 + Math.floor(t * 18)) > 0.08) continue;
+      const sh = Math.round((hash1(cy + t) - 0.5) * 14);
+      for (let cx = 0; cx < COLS; cx++) srcIdx[cy * COLS + cx] = cy * COLS + Math.min(COLS - 1, Math.max(0, cx + sh));
+    }
+  }
+  const data = img.data;
+  data.fill(0);
+  for (let k = 3; k < data.length; k += 4) data[k] = 255;
+  const nr = RAMP.length - 1;
+  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+    const k0 = cy * COLS + cx, k = srcIdx ? srcIdx[k0] : k0;
+    let r = SR[k] + AR[k] + flash, g = SG[k] + AG[k] + flash, b = SB[k] + AB[k] + flash;
+    if (eyesOnly) { const hot = AR[k] > 0.25 && AR[k] > AB[k] * 2; if (!hot) continue; r = AR[k]; g = AG[k]; b = AB[k]; }
+    const lum = Math.max(r, g, b);
+    let lv = Math.floor(Math.pow(Math.min(lum, 1.3) / 1.3, 0.55) * nr + (NOISE[k] - 0.5) * 3);
+    const solid = Z[k] < Infinity;
+    if (solid && lum > 0.02) lv = Math.max(lv, 3);
+    if (lum < 0.02) { if (NOISE[k] > 0.992) lv = 1; else continue; }
+    const ch = Math.min(nr, Math.max(1, lv));
+    const m = 1.6 * (eyesOnly ? 1 : fade);
+    const R8 = 255 * (1 - Math.exp(-1.4 * r * m)), G8 = 255 * (1 - Math.exp(-1.4 * g * m)), B8 = 255 * (1 - Math.exp(-1.4 * b * m));
+    const a = atlas[ch], ox = cx * CW, oy = cy * CH;
+    for (let py = 0; py < CH; py++) {
+      let o = ((oy + py) * W + ox) * 4;
+      for (let px = 0; px < CW; px++, o += 4) {
+        const al = a[py * CW + px];
+        if (al > 0) { data[o] = R8 * al; data[o + 1] = G8 * al; data[o + 2] = B8 * al; }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  sctx.clearRect(0, 0, 180, 248); sctx.drawImage(canvas, 0, 0, W, SH, 0, 0, 180, 248);
+  tctx.clearRect(0, 0, 60, 83); tctx.drawImage(small, 0, 0, 60, 83);
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = 0.5; ctx.drawImage(small, 0, 0, 180, 248, 0, 0, W, SH);
+  ctx.globalAlpha = 0.4; ctx.drawImage(tiny, 0, 0, 60, 83, 0, 0, W, SH);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+  drawHUD(t);
+  drawPanel(t, fps);
+}
+
+let paused = false, t0 = performance.now(), pauseAt = 0, last = performance.now(), fpsAvg = 30;
+window.renderAt = (t) => { window.__fixed = true; render(t, 30); };
+function loop(now) {
+  if (window.__fixed) return;
+  const dt = now - last; last = now; fpsAvg = fpsAvg * 0.95 + (1000 / Math.max(dt, 1)) * 0.05;
+  if (!paused) render(((now - t0) / 1000) % DURATION, Math.round(fpsAvg));
+  requestAnimationFrame(loop);
+}
+document.addEventListener("keydown", e => {
+  if (e.code === "Space") { paused = !paused; if (paused) pauseAt = performance.now(); else t0 += performance.now() - pauseAt; e.preventDefault(); }
+});
+canvas.addEventListener("click", () => { t0 = performance.now(); paused = false; });
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

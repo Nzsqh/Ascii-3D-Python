@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dragon Invocation</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { height: 100vh; max-width: 100vw; aspect-ratio: 9 / 16; object-fit: contain; display: block; background: #000; }
+  #hint { position: fixed; bottom: 8px; right: 12px; color: #444; font: 11px monospace; }
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<div id="hint">space: pause · click: restart</div>
+<script id="main">
+const W = 720, H = 1280, CW = 6, CH = 11, COLS = 120, ROWS = 90, SH = ROWS * CH, CYC = 500;
+const N = COLS * ROWS, DURATION = 30;
+const RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+const RUNES = "#<>{}[]/\\|=+*^~xX%&";
+const CHARS = RAMP + RUNES.split("").filter(c => !RAMP.includes(c)).join("");
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const img = ctx.createImageData(W, SH);
+const small = document.createElement("canvas"); small.width = 180; small.height = 248;
+const sctx = small.getContext("2d");
+const tiny = document.createElement("canvas"); tiny.width = 60; tiny.height = 83;
+const tctx = tiny.getContext("2d");
+
+const Z = new Float32Array(N), SR = new Float32Array(N), SG = new Float32Array(N), SB = new Float32Array(N);
+const AR = new Float32Array(N), AG = new Float32Array(N), AB = new Float32Array(N);
+const OV = new Int16Array(N), OR = new Float32Array(N), OG = new Float32Array(N), OB = new Float32Array(N);
+const NOISE = new Float32Array(N);
+for (let i = 0; i < N; i++) NOISE[i] = hash1(i * 1.37 + 0.5);
+
+const atlas = buildAtlas();
+
+function buildAtlas() {
+  const c = document.createElement("canvas"); c.width = CW; c.height = CH;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  const out = [];
+  for (const ch of CHARS) {
+    g.clearRect(0, 0, CW, CH);
+    g.fillStyle = "#fff"; g.font = "bold 10px Menlo, Consolas, 'DejaVu Sans Mono', monospace";
+    g.textBaseline = "middle"; g.textAlign = "center";
+    g.fillText(ch, CW / 2, CH / 2 + 0.5);
+    const d = g.getImageData(0, 0, CW, CH).data, a = new Float32Array(CW * CH);
+    for (let k = 0; k < CW * CH; k++) a[k] = d[k * 4 + 3] / 255;
+    out.push(a);
+  }
+  return out;
+}
+
+function hash1(n) { const s = Math.sin(n * 12.9898) * 43758.5453; return s - Math.floor(s); }
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+  const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+  const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+function smooth(a, b, x) { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+function norm(v) { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function mix3(a, b, s) { return [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]; }
+
+function energy(t) {
+  return 0.06 + 0.94 * smooth(3, 9.5, t) - 0.45 * smooth(10, 12, t) + 0.25 * smooth(16, 22, t) + 0.8 * smooth(23.3, 24.2, t) - 0.9 * smooth(24.4, 28, t);
+}
+
+function helix(u) {
+  const a = 1.05 * u + 0.3, R = 2.45 + 0.35 * Math.sin(0.7 * u);
+  return [R * Math.cos(a), 0.15 + 0.5 * u, R * Math.sin(a)];
+}
+
+const U1 = 8.0, LB = 3.2, LU = 6.6;
+const P0 = helix(U1), T0 = norm([helix(U1 + 0.01)[0] - P0[0], helix(U1 + 0.01)[1] - P0[1], helix(U1 + 0.01)[2] - P0[2]]);
+const PE = [0, 6.1, 2.1], TE = norm([0, 0.32, 1]);
+
+function dragonPath(u) {
+  if (u <= U1) return helix(u);
+  const q = Math.min((u - U1) / LB, 1), over = Math.max(u - U1 - LB, 0);
+  const b1 = [P0[0] + T0[0] * 2.6, P0[1] + T0[1] * 2.6, P0[2] + T0[2] * 2.6];
+  const b2 = [PE[0] - TE[0] * 2.4, PE[1] - TE[1] * 2.4, PE[2] - TE[2] * 2.4];
+  const m = 1 - q, w0 = m * m * m, w1 = 3 * m * m * q, w2 = 3 * m * q * q, w3 = q * q * q;
+  return [w0 * P0[0] + w1 * b1[0] + w2 * b2[0] + w3 * PE[0] + TE[0] * over,
+          w0 * P0[1] + w1 * b1[1] + w2 * b2[1] + w3 * PE[1] + TE[1] * over,
+          w0 * P0[2] + w1 * b1[2] + w2 * b2[2] + w3 * PE[2] + TE[2] * over];
+}
+
+function headU(t) {
+  return 5.0 + 0.15 * Math.min(Math.max(t - 10, 0), 6) + (U1 + LB - 5.9) * smooth(16, 23, t) + 0.05 * Math.sin(t * 1.3) * smooth(23, 24, t);
+}
+
+function bodyRadius(s) {
+  return Math.max(0.045, 0.43 * Math.pow(1 - s, 0.85) * Math.pow(Math.min(1, (s + 0.06) / 0.2), 0.5));
+}
+
+function fib(n, cb) {
+  const ga = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < n; i++) {
+    const y = 1 - (i + 0.5) / n * 2, r = Math.sqrt(1 - y * y), th = ga * i;
+    cb(Math.cos(th) * r, y, Math.sin(th) * r);
+  }
+}
+
+const HEAD = { x: [], y: [], z: [], nx: [], ny: [], nz: [], m: [], sp: [], jaw: [] };
+function addPt(x, y, z, nx, ny, nz, m, sp, jaw) {
+  HEAD.x.push(x); HEAD.y.push(y); HEAD.z.push(z); const n = norm([nx, ny, nz]);
+  HEAD.nx.push(n[0]); HEAD.ny.push(n[1]); HEAD.nz.push(n[2]); HEAD.m.push(m); HEAD.sp.push(sp); HEAD.jaw.push(jaw ? 1 : 0);
+}
+function ellipsoid(c, r, m, jaw, sp = 0.035) {
+  const area = 4 * Math.PI * Math.pow((r[0] * r[1] + r[0] * r[2] + r[1] * r[2]) / 3, 1);
+  const n = Math.max(40, Math.round(area / (sp * sp)));
+  fib(n, (x, y, z) => addPt(c[0] + x * r[0], c[1] + y * r[1], c[2] + z * r[2], x / r[0], y / r[1], z / r[2], m, sp * 1.1, jaw));
+}
+function tube(f, n, ring, r0, r1, m, jaw) {
+  for (let i = 0; i < n; i++) {
+    const k = i / (n - 1), p = f(k), p2 = f(Math.min(k + 0.01, 1)), p1 = f(Math.max(k - 0.01, 0));
+    const tg = norm([p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]]);
+    let a = norm(cross(tg, [0, 1, 0.2])), b = cross(tg, a);
+    const r = r0 + (r1 - r0) * k;
+    for (let j = 0; j < ring; j++) {
+      const th = j / ring * Math.PI * 2, nx = a[0] * Math.cos(th) + b[0] * Math.sin(th), ny = a[1] * Math.cos(th) + b[1] * Math.sin(th), nz = a[2] * Math.cos(th) + b[2] * Math.sin(th);
+      addPt(p[0] + nx * r, p[1] + ny * r, p[2] + nz * r, nx, ny, nz, m, Math.max(r * 2.2, 0.03), jaw);
+    }
+  }
+}
+
+function buildHead() {
+  ellipsoid([0, 0.06, 0], [0.52, 0.36, 0.34], 1);
+  for (const sd of [1, -1]) {
+    ellipsoid([0.24, 0.23, 0.17 * sd], [0.24, 0.08, 0.11], 1);
+    ellipsoid([-0.06, -0.05, 0.31 * sd], [0.28, 0.19, 0.07], 2);
+    ellipsoid([0.37, 0.13, 0.25 * sd], [0.07, 0.06, 0.06], 5, false, 0.02);
+    ellipsoid([0.9, 0.08, 0.1 * sd], [0.07, 0.05, 0.05], 1, false, 0.025);
+    tube(k => [-0.12 - 0.95 * k, 0.28 + 0.62 * k - 0.32 * k * k, (0.15 + 0.24 * k) * sd], 26, 10, 0.09, 0.012, 3);
+    tube(k => [0.08 - 0.35 * k, 0.26 + 0.22 * k, (0.24 + 0.2 * k) * sd], 10, 6, 0.04, 0.006, 3);
+    for (let i = 0; i < 7; i++) {
+      const x = 0.38 + i * 0.09;
+      tube(k => [x, -0.17 - 0.09 * k, 0.17 * sd * (1 - 0.1 * i / 7)], 5, 5, 0.022, 0.003, 4);
+      tube(k => [x + 0.04, -0.23 + 0.08 * k, 0.15 * sd * (1 - 0.1 * i / 7)], 5, 5, 0.018, 0.003, 4, true);
+    }
+  }
+  ellipsoid([0.56, -0.02, 0], [0.48, 0.2, 0.25], 1);
+  ellipsoid([0.99, 0.0, 0], [0.13, 0.13, 0.17], 1, false, 0.03);
+  ellipsoid([0.48, -0.27, 0], [0.5, 0.08, 0.22], 2, true);
+  ellipsoid([0.42, -0.19, 0], [0.42, 0.05, 0.17], 6, false, 0.04);
+}
+buildHead();
+const HN = HEAD.x.length;
+const HX = Float32Array.from(HEAD.x), HY = Float32Array.from(HEAD.y), HZ = Float32Array.from(HEAD.z);
+const HNX = Float32Array.from(HEAD.nx), HNY = Float32Array.from(HEAD.ny), HNZ = Float32Array.from(HEAD.nz);
+const HM = Uint8Array.from(HEAD.m), HSP = Float32Array.from(HEAD.sp), HJ = Uint8Array.from(HEAD.jaw), HRND = new Float32Array(HN);
+for (let i = 0; i < HN; i++) HRND[i] = hash1(i * 3.1 + 7);
+
+const MAT = [
+  null,
+  [0.10, 0.42, 0.50],
+  [0.80, 0.60, 0.22],
+  [0.90, 0.80, 0.55],
+  [0.95, 0.95, 0.90],
+  [1.00, 0.75, 0.25],
+  [0.60, 0.08, 0.10],
+];
+
+const STONES = [];
+for (let k = 0; k < 7; k++) {
+  const a = k / 7 * Math.PI * 2 + 0.25, rad = 6.3, h = 2.2 + 1.3 * hash1(k + 4), w = 0.32;
+  const cx = rad * Math.cos(a), cz = rad * Math.sin(a), ux = Math.cos(a), uz = Math.sin(a);
+  for (let face = 0; face < 4; face++) {
+    const fa = a + face * Math.PI / 2, nx = Math.cos(fa), nz = Math.sin(fa), tx = -nz, tz = nx;
+    for (let yy = 0; yy < h; yy += 0.06) for (let ss = -w; ss <= w; ss += 0.06) {
+      const taper = 1 - 0.25 * yy / h;
+      STONES.push([cx + (nx * w + tx * ss) * taper, yy, cz + (nz * w + tz * ss) * taper, nx, 0.05, nz, yy, k, ss]);
+    }
+  }
+  for (let ss = -w; ss <= w; ss += 0.06) for (let tt = -w; tt <= w; tt += 0.06) STONES.push([cx + ss * 0.75, h, cz + tt * 0.75, 0, 1, 0, h, k, 9]);
+}
+
+const VORTEX = [], DUST = [], CONV = [], BURST = [], AURA = [], SHELL = [];
+for (let i = 0; i < 1700; i++) VORTEX.push([hash1(i + 0.1) * 6.283, 0.6 + 4.2 * hash1(i + 0.2), hash1(i + 0.3), 0.6 + hash1(i + 0.4)]);
+for (let i = 0; i < 650; i++) DUST.push([(hash1(i + 1.1) - 0.5) * 22, hash1(i + 1.2) * 10, (hash1(i + 1.3) - 0.5) * 22 - 2, hash1(i + 1.4)]);
+for (let i = 0; i < 2200; i++) CONV.push([hash1(i + 2.1), hash1(i + 2.2) * 6.283, hash1(i + 2.3) * 6.283, 1 + 4 * hash1(i + 2.4), hash1(i + 2.5)]);
+for (let i = 0; i < 2600; i++) { const v = norm([hash1(i + 3.1) - 0.5, hash1(i + 3.2) - 0.35, hash1(i + 3.3) - 0.5]); BURST.push([v[0], v[1], v[2], 4 + 10 * hash1(i + 3.4), hash1(i + 3.5)]); }
+for (let i = 0; i < 1400; i++) AURA.push([hash1(i + 4.1), hash1(i + 4.2) * 6.283, hash1(i + 4.3), 0.3 + hash1(i + 4.4)]);
+fib(900, (x, y, z) => SHELL.push([x, y, z]));
+
+const NS = 330, NR = 28;
+const BX = new Float32Array(NS), BY = new Float32Array(NS), BZ = new Float32Array(NS);
+const BT = new Float32Array(NS * 3), BS = new Float32Array(NS * 3), BN = new Float32Array(NS * 3), BRAD = new Float32Array(NS);
+
+function camera(t) {
+  const keys = [
+    [0.0, [1.2, 0.9, 14.0], [0, 1.6, 0], 52],
+    [4.0, [0.6, 1.1, 10.0], [0, 1.8, 0], 52],
+    [7.0, [-6.0, 2.4, 7.4], [0, 2.4, 0], 54],
+    [10.0, [-7.6, 3.6, 2.2], [0, 3.0, 0], 54],
+    [13.0, [6.6, 0.45, 6.2], [0, 3.4, 0], 58],
+    [16.0, [8.2, 1.0, -1.5], [0, 3.6, 0], 58],
+    [19.5, [5.5, 3.0, 8.5], [0, 4.4, 0.5], 56],
+    [23.0, [1.2, 5.6, 9.6], [0, 5.6, 1.6], 50],
+    [24.2, [0.3, 5.7, 7.9], [0, 5.9, 1.9], 50],
+    [27.0, [0.0, 4.8, 13.5], [0, 4.4, 0.5], 56],
+    [30.0, [0.0, 4.6, 15.0], [0, 4.2, 0.3], 56],
+  ];
+  let i = 0; while (i < keys.length - 2 && t > keys[i + 1][0]) i++;
+  const k0 = keys[Math.max(i - 1, 0)], k1 = keys[i], k2 = keys[i + 1], k3 = keys[Math.min(i + 2, keys.length - 1)];
+  const s = Math.min(1, Math.max(0, (t - k1[0]) / (k2[0] - k1[0])));
+  const cr = (a, b, c, d) => { const s2 = s * s, s3 = s2 * s; return 0.5 * (2 * b + (-a + c) * s + (2 * a - 5 * b + 4 * c - d) * s2 + (-a + 3 * b - 3 * c + d) * s3); };
+  const eye = [0, 1, 2].map(j => cr(k0[1][j], k1[1][j], k2[1][j], k3[1][j]));
+  let tgt = [0, 1, 2].map(j => cr(k0[2][j], k1[2][j], k2[2][j], k3[2][j]));
+  const fov = cr(k0[3], k1[3], k2[3], k3[3]);
+  const follow = smooth(16.5, 18.5, t) * (1 - smooth(22.5, 23.5, t));
+  if (follow > 0) { const hp = dragonPath(headU(t)); tgt = mix3(tgt, [hp[0] * 0.6, hp[1], hp[2] * 0.6], follow * 0.7); }
+  const shake = 0.12 * Math.exp(-Math.max(t - 24.2, 0) * 3.5) * (t > 24.2) + 0.02 * smooth(7, 9.5, t) * (1 - smooth(10, 11, t));
+  if (shake > 0.001) { eye[0] += shake * Math.sin(t * 91); eye[1] += shake * Math.sin(t * 73 + 1); }
+  const f = norm([tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]]);
+  const r = norm(cross(f, [0, 1, 0])), u = cross(r, f);
+  return { e: eye, f, r, u, F: (SH / 2) / Math.tan(fov * Math.PI / 360) };
+}
+
+let CAM;
+function splatSolid(x, y, z, sp, cr, cg, cb) {
+  const dx = x - CAM.e[0], dy = y - CAM.e[1], dz = z - CAM.e[2];
+  const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+  if (zc < 0.1) return;
+  const px = W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc;
+  const py = CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc;
+  const rp = Math.max(0.5 * CW, sp * CAM.F / zc * 0.62);
+  const x0 = Math.max(0, Math.floor((px - rp) / CW)), x1 = Math.min(COLS - 1, Math.floor((px + rp) / CW));
+  const y0 = Math.max(0, Math.floor((py - rp) / CH)), y1 = Math.min(ROWS - 1, Math.floor((py + rp) / CH));
+  for (let cy = y0; cy <= y1; cy++) for (let cx = x0; cx <= x1; cx++) {
+    const k = cy * COLS + cx;
+    if (zc < Z[k]) { Z[k] = zc; SR[k] = cr; SG[k] = cg; SB[k] = cb; }
+  }
+}
+function splatAdd(x, y, z, rad, cr, cg, cb) {
+  const dx = x - CAM.e[0], dy = y - CAM.e[1], dz = z - CAM.e[2];
+  const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+  if (zc < 0.1) return;
+  const px = W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc;
+  const py = CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc;
+  const rc = Math.min(4, Math.max(0.55, rad * CAM.F / zc / CW));
+  const span = Math.ceil(rc * 1.6);
+  const fx = px / CW, fy = py / CH, ix = Math.floor(fx), iy = Math.floor(fy);
+  for (let oy = -span; oy <= span; oy++) {
+    const cy = iy + oy; if (cy < 0 || cy >= ROWS) continue;
+    for (let ox = -span; ox <= span; ox++) {
+      const cx = ix + ox; if (cx < 0 || cx >= COLS) continue;
+      const ddx = cx + 0.5 - fx, ddy = (cy + 0.5 - fy) * CH / CW;
+      const w = Math.exp(-(ddx * ddx + ddy * ddy) / (2 * rc * rc));
+      if (w < 0.04) continue;
+      const k = cy * COLS + cx;
+      if (zc > Z[k] + 0.08) continue;
+      AR[k] += cr * w; AG[k] += cg * w; AB[k] += cb * w;
+    }
+  }
+}
+function overlay(x, y, z, ch, cr, cg, cb) {
+  const dx = x - CAM.e[0], dy = y - CAM.e[1], dz = z - CAM.e[2];
+  const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+  if (zc < 0.1) return;
+  const cx = Math.floor((W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc) / CW);
+  const cy = Math.floor((CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc) / CH);
+  if (cx < 0 || cx >= COLS || cy < 0 || cy >= ROWS) return;
+  const k = cy * COLS + cx;
+  if (zc > Z[k] + 0.05) return;
+  OV[k] = ch; OR[k] = cr; OG[k] = cg; OB[k] = cb;
+}
+
+function background(t, E) {
+  const { e, f, r, u, F } = CAM;
+  const beamH = 14 * smooth(5.5, 9.5, t) * (1 - smooth(10.2, 11.5, t)) + 16 * smooth(23.6, 24.2, t) * (1 - smooth(24.4, 26, t));
+  const beamI = (0.6 + 0.4 * Math.sin(t * 23) * 0.15) * (smooth(5.5, 8, t) * (1 - smooth(10.2, 11.5, t)) + 1.4 * smooth(23.6, 24.2, t) * (1 - smooth(24.4, 26, t)));
+  const rot = t * 0.06 + smooth(4, 12, t) * 1.5;
+  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+    const k = cy * COLS + cx;
+    const sx = (cx + 0.5) * CW - W / 2, sy = CYC - (cy + 0.5) * CH;
+    let dx = f[0] + (r[0] * sx + u[0] * sy) / F, dy = f[1] + (r[1] * sx + u[1] * sy) / F, dz = f[2] + (r[2] * sx + u[2] * sy) / F;
+    const dl = Math.hypot(dx, dy, dz); dx /= dl; dy /= dl; dz /= dl;
+    Z[k] = Infinity; AR[k] = AG[k] = AB[k] = 0; OV[k] = -1;
+    let cr, cg, cb;
+    if (dy < -0.001) {
+      const tg = -e[1] / dy, px = e[0] + dx * tg, pz = e[2] + dz * tg, rr = Math.hypot(px, pz);
+      Z[k] = tg * (dx * f[0] + dy * f[1] + dz * f[2]);
+      const ld = Math.hypot(rr, 2.2), glow = (0.08 + 2.6 * E / (1 + (ld / 2.4) ** 2));
+      if (rr < 4.5) {
+        const ang = Math.atan2(pz, px);
+        const ringG = Math.min(Math.abs(rr - 1.4), Math.abs(rr - 2.6), Math.abs(rr - 3.8), Math.abs(rr - 4.45));
+        const seg = Math.abs(((ang * 12 / Math.PI) % 1 + 1) % 1 - 0.5) < 0.03 && rr > 1.4;
+        const grout = ringG < 0.04 || seg;
+        const tex = 0.55 + 0.45 * vnoise(px * 2.3, pz * 2.3);
+        cr = 0.16 * tex * glow * (grout ? 0.4 : 1); cg = 0.17 * tex * glow * (grout ? 0.4 : 1); cb = 0.22 * tex * glow * (grout ? 0.4 : 1);
+        const crack = Math.abs(vnoise(px * 1.3 + 9, pz * 1.3) - 0.5);
+        const ca = smooth(5, 9, t) * (1 - 0.6 * smooth(11, 13, t)) + smooth(23.5, 24.3, t);
+        if (crack < 0.025 * ca) { const g = (1 - crack / (0.025 * ca + 1e-6)) * 1.2 * ca; cr += 0.3 * g; cg += 0.75 * g; cb += 1.0 * g; }
+        if (ringG < 0.07) { const g = E * 0.9 * (0.6 + 0.4 * Math.sin(ang * 6 - t * 3 * (rr < 3 ? 1 : -1))); cr += 0.2 * g; cg += 0.6 * g; cb += 1.0 * g; }
+      } else {
+        const tex = 0.4 + 0.6 * vnoise(px * 0.9, pz * 0.9);
+        cr = 0.06 * tex * glow; cg = 0.055 * tex * glow; cb = 0.08 * tex * glow;
+      }
+      const fog = Math.exp(-tg * 0.05);
+      cr = cr * fog + 0.02 * (1 - fog); cg = cg * fog + 0.012 * (1 - fog); cb = cb * fog + 0.035 * (1 - fog);
+    } else {
+      const el = Math.max(dy, 0), az = Math.atan2(dz, dx);
+      cr = 0.035 * (1 - el) + 0.004; cg = 0.015 * (1 - el) + 0.004; cb = 0.08 * (1 - el) + 0.012;
+      const sw = az + rot / (0.3 + el * 2);
+      const cl = vnoise(sw * 2.2 + 3, el * 9) * 0.65 + vnoise(sw * 5.1, el * 21 + 4) * 0.35;
+      const cloud = Math.max(cl - 0.5, 0) * 2.4 * smooth(0.02, 0.2, el);
+      const lit = 0.06 + 1.2 * E * Math.exp(-Math.abs(az - Math.atan2(-e[2], -e[0])) * 0.4) * (0.4 + el);
+      cr += cloud * (0.10 + 0.25 * lit); cg += cloud * (0.06 + 0.45 * lit); cb += cloud * (0.16 + 0.7 * lit);
+      const mtn = 0.03 + 0.07 * vnoise(az * 2.2, 1) ** 1.6 + 0.018 * vnoise(az * 11, 2);
+      if (dy < mtn) { cr = 0.008; cg = 0.008; cb = 0.016; Z[k] = 900; }
+      else if (hash2(Math.floor(dx * 220), Math.floor(dy * 220) + Math.floor(dz * 220) * 7) > 0.991 && cloud < 0.25) {
+        const tw = 0.4 + 0.6 * Math.abs(Math.sin(t * 2 + k)); cr += 0.5 * tw; cg += 0.5 * tw; cb += 0.6 * tw;
+      }
+    }
+    SR[k] = cr; SG[k] = cg; SB[k] = cb;
+    if (beamH > 0) {
+      const a2 = dx * dx + dz * dz;
+      if (a2 > 1e-6) {
+        const ts = -(e[0] * dx + e[2] * dz) / a2;
+        if (ts > 0) {
+          const qx = e[0] + dx * ts, qz = e[2] + dz * ts, qy = e[1] + dy * ts, dd = Math.hypot(qx, qz);
+          const depth = ts * (dx * f[0] + dy * f[1] + dz * f[2]);
+          if (qy > 0 && qy < beamH && depth < Z[k]) {
+            const fall = 1 - qy / beamH;
+            const g = beamI * (1.6 * Math.exp(-(dd / 0.18) ** 2) + 0.35 / (1 + (dd / 0.7) ** 2)) * (0.4 + 0.6 * fall);
+            AR[k] += 0.55 * g; AG[k] += 0.85 * g; AB[k] += 1.0 * g;
+          }
+        }
+      }
+    }
+  }
+}
+
+function computeBody(t) {
+  const uh = headU(t);
+  for (let i = 0; i < NS; i++) {
+    const s = i / (NS - 1), u = uh - s * LU;
+    const p = dragonPath(u), pa = dragonPath(u + 0.01), pb = dragonPath(u - 0.01);
+    const T = norm([pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]]);
+    let S = norm(cross(T, [0, 1, 0])); if (!isFinite(S[0])) S = [1, 0, 0];
+    const Nn = cross(S, T);
+    const wav = 0.14 * Math.sin(9 * s - 4.2 * t) * smooth(0.03, 0.15, s);
+    BX[i] = p[0] + S[0] * wav; BY[i] = p[1] + S[1] * wav + 0.08 * Math.sin(6 * s - 3 * t); BZ[i] = p[2] + S[2] * wav;
+    BT.set(T, i * 3); BS.set(S, i * 3); BN.set(Nn, i * 3); BRAD[i] = bodyRadius(s);
+  }
+}
+
+function formation(s, t) { const st = 10.6 + 3.8 * s; return [st, st + 1.4]; }
+
+function shade(px, py, pz, nx, ny, nz, br, bg, bb, E, t, emit) {
+  const vx = CAM.e[0] - px, vy = CAM.e[1] - py, vz = CAM.e[2] - pz, vl = Math.hypot(vx, vy, vz);
+  const ndv = Math.max(0, (nx * vx + ny * vy + nz * vz) / vl);
+  const lx = -px, ly = 2.5 - py, lz = -pz, ll = Math.hypot(lx, ly, lz);
+  const dif = Math.max(0, (nx * lx + ny * ly + nz * lz) / ll) * (0.4 + 1.6 * E) / (1 + (ll / 5) ** 2);
+  const key = Math.max(0, nx * -0.45 + ny * 0.7 + nz * 0.55) * 0.85;
+  const fill = Math.max(0, -nx * 0.6 + ny * 0.2 - nz * 0.4) * 0.25;
+  const rim = Math.pow(1 - ndv, 2.6) * (0.5 + 0.9 * E);
+  return [br * (0.06 + dif * 0.6 + key + fill * 0.6) + rim * 0.25 + emit[0],
+          bg * (0.06 + dif * 0.9 + key + fill * 0.8) + rim * 0.75 + emit[1],
+          bb * (0.08 + dif * 1.0 + key * 1.05 + fill) + rim * 1.0 + emit[2]];
+}
+
+function renderDragon(t, E) {
+  if (t < 10.4) return;
+  computeBody(t);
+  for (let i = 0; i < NS; i++) {
+    const s = i / (NS - 1), [st, so] = formation(s, t);
+    if (t < st) continue;
+    const solid = t > so, phase = (t - st) / (so - st);
+    const r = BRAD[i], cx = BX[i], cy = BY[i], cz = BZ[i];
+    const Tx = BT[i * 3], Ty = BT[i * 3 + 1], Tz = BT[i * 3 + 2], Sx = BS[i * 3], Sy = BS[i * 3 + 1], Sz = BS[i * 3 + 2];
+    const Nx = BN[i * 3], Ny = BN[i * 3 + 1], Nz = BN[i * 3 + 2];
+    const pulse = Math.pow(0.5 + 0.5 * Math.sin(38 * s - 7 * t), 10) * (0.6 + E);
+    const front = Math.exp(-((t - st) / 0.25) ** 2);
+    for (let j = 0; j < NR; j++) {
+      const th = j / NR * Math.PI * 2, c = Math.cos(th), sn = Math.sin(th);
+      const nx = Nx * c + Sx * sn, ny = Ny * c + Sy * sn, nz = Nz * c + Sz * sn;
+      const px = cx + nx * r, py = cy + ny * r, pz = cz + nz * r;
+      if (!solid) {
+        if (j % 4 && i % 7) continue;
+        const g = 0.35 + 0.6 * (1 - phase) + 2.5 * front;
+        splatAdd(px, py, pz, 0, 0.35 * g, 0.85 * g, 1.0 * g);
+        continue;
+      }
+      let base;
+      if (c < -0.5) { const stripe = (i % 5 === 0) ? 0.45 : 1; base = [0.85 * stripe, 0.62 * stripe, 0.24 * stripe]; }
+      else { const sc = 0.72 + 0.28 * Math.cos(i * 2.2 + (j % 2) * 1.6); base = [0.07 * sc, 0.36 * sc, 0.46 * sc]; }
+      const ridge = Math.exp(-((th > Math.PI ? th - 2 * Math.PI : th) / 0.5) ** 2);
+      const em = [0.15 * pulse * ridge + 0.6 * front, 0.65 * pulse * ridge + 0.9 * front, 1.0 * pulse * ridge + 1.0 * front];
+      const col = shade(px, py, pz, nx, ny, nz, base[0], base[1], base[2], E, t, em);
+      splatSolid(px, py, pz, Math.max(r * 0.24, 0.055), col[0], col[1], col[2]);
+    }
+    if (solid && i % 5 === 0 && s > 0.05 && s < 0.95) {
+      const L = 0.3 * r / 0.43 + 0.06;
+      for (let k = 0; k < 6; k++) {
+        const q = k / 5, rr = r + L * q;
+        const px = cx + Nx * rr - Tx * L * 0.6 * q, py = cy + Ny * rr - Ty * L * 0.6 * q, pz = cz + Nz * rr - Tz * L * 0.6 * q;
+        splatSolid(px, py, pz, 0.05 * (1 - q) + 0.02, 0.55 + 0.4 * q, 0.75, 0.85);
+      }
+      const fl = 0.5 + 0.5 * Math.sin(t * 9 + i);
+      for (let k = 0; k < 4; k++) {
+        const q = (k + fl) / 4;
+        splatAdd(cx + Nx * (r + L + q * 0.35) - Tx * q * 0.3, cy + Ny * (r + L + q * 0.35) - Ty * q * 0.3, cz + Nz * (r + L + q * 0.35) - Tz * q * 0.3,
+                 0.05, 0.12 * (1 - q) * E, 0.45 * (1 - q) * E, 0.8 * (1 - q) * E);
+      }
+    }
+  }
+  for (const sl of [0.16, 0.52]) {
+    const i = Math.round(sl * (NS - 1)), [st, so] = formation(sl, t);
+    if (t < so) continue;
+    const r = BRAD[i];
+    for (const sd of [1, -1]) {
+      const Tx = BT[i * 3], Ty = BT[i * 3 + 1], Tz = BT[i * 3 + 2], Sx = BS[i * 3] * sd, Sy = BS[i * 3 + 1] * sd, Sz = BS[i * 3 + 2] * sd;
+      const Nx = BN[i * 3], Ny = BN[i * 3 + 1], Nz = BN[i * 3 + 2];
+      const sw = 0.25 * Math.sin(t * 2.4 + sl * 9 + sd);
+      const sh = [BX[i] + Sx * r * 0.85 - Nx * r * 0.3, BY[i] + Sy * r * 0.85 - Ny * r * 0.3, BZ[i] + Sz * r * 0.85 - Nz * r * 0.3];
+      const el = [sh[0] + Sx * 0.42 - Nx * 0.32 + Tx * sw, sh[1] + Sy * 0.42 - Ny * 0.32 + Ty * sw, sh[2] + Sz * 0.42 - Nz * 0.32 + Tz * sw];
+      const pw = [el[0] - Nx * 0.36 + Tx * 0.28 + Sx * 0.05, el[1] - Ny * 0.36 + Ty * 0.28 + Sy * 0.05, el[2] - Nz * 0.36 + Tz * 0.28 + Sz * 0.05];
+      const segs = [[sh, el, 0.13, 0.09], [el, pw, 0.09, 0.06]];
+      for (const [a, b, r0, r1] of segs) {
+        const dir = norm([b[0] - a[0], b[1] - a[1], b[2] - a[2]]), aa = norm(cross(dir, [0.3, 1, 0.1])), bb = cross(dir, aa);
+        for (let k = 0; k <= 10; k++) {
+          const q = k / 10, rr = r0 + (r1 - r0) * q, p = mix3(a, b, q);
+          for (let j = 0; j < 10; j++) {
+            const th = j / 10 * 6.283, nx = aa[0] * Math.cos(th) + bb[0] * Math.sin(th), ny = aa[1] * Math.cos(th) + bb[1] * Math.sin(th), nz = aa[2] * Math.cos(th) + bb[2] * Math.sin(th);
+            const col = shade(p[0] + nx * rr, p[1] + ny * rr, p[2] + nz * rr, nx, ny, nz, 0.1, 0.38, 0.46, E, t, [0, 0, 0]);
+            splatSolid(p[0] + nx * rr, p[1] + ny * rr, p[2] + nz * rr, 0.07, col[0], col[1], col[2]);
+          }
+        }
+      }
+      for (const spread of [-0.5, 0, 0.5]) {
+        const cd = norm([Tx + Sx * spread * 0.6 - Nx * 0.3, Ty + Sy * spread * 0.6 - Ny * 0.3, Tz + Sz * spread * 0.6 - Nz * 0.3]);
+        for (let k = 0; k <= 8; k++) {
+          const q = k / 8, curl = q * q * 0.18;
+          const px = pw[0] + cd[0] * q * 0.32 - Nx * curl, py = pw[1] + cd[1] * q * 0.32 - Ny * curl, pz = pw[2] + cd[2] * q * 0.32 - Nz * curl;
+          splatSolid(px, py, pz, 0.045 * (1 - q) + 0.02, 0.95, 0.85 * (1 - 0.3 * q), 0.55);
+        }
+      }
+    }
+  }
+  renderHead(t, E);
+}
+
+function renderHead(t, E) {
+  const [st, so] = formation(0, t);
+  const solid = t > so, phase = Math.min(1, (t - st) / (so - st));
+  const T = [BT[0], BT[1], BT[2]], S = [BS[0], BS[1], BS[2]], Nn = [BN[0], BN[1], BN[2]];
+  const roar = smooth(23.3, 23.8, t) * (1 - smooth(26.5, 28, t));
+  const pitch = 0.22 * roar - 0.05 * Math.sin(t * 1.1);
+  const cp = Math.cos(pitch), spn = Math.sin(pitch);
+  const F = [T[0] * cp + Nn[0] * spn, T[1] * cp + Nn[1] * spn, T[2] * cp + Nn[2] * spn];
+  const U = [Nn[0] * cp - T[0] * spn, Nn[1] * cp - T[1] * spn, Nn[2] * cp - T[2] * spn];
+  const C = [BX[0] + T[0] * 0.25, BY[0] + T[1] * 0.25 + 0.05, BZ[0] + T[2] * 0.25];
+  const jaw = 0.08 + 0.55 * roar + 0.04 * Math.sin(t * 2);
+  const jc = Math.cos(-jaw), js = Math.sin(-jaw);
+  const eyeOn = smooth(16.3, 17.2, t);
+  const sc = 1.05;
+  for (let i = 0; i < HN; i++) {
+    let x = HX[i], y = HY[i], nx = HNX[i], ny = HNY[i];
+    if (HJ[i]) {
+      const ox = x - 0.05, oy = y + 0.14;
+      x = 0.05 + ox * jc - oy * js; y = -0.14 + ox * js + oy * jc;
+      const nnx = nx * jc - ny * js; ny = nx * js + ny * jc; nx = nnx;
+    }
+    const z = HZ[i], nz = HNZ[i];
+    const px = C[0] + (F[0] * x + U[0] * y + S[0] * z) * sc, py = C[1] + (F[1] * x + U[1] * y + S[1] * z) * sc, pz = C[2] + (F[2] * x + U[2] * y + S[2] * z) * sc;
+    if (!solid) {
+      if (HRND[i] > 0.18 + 0.4 * phase) continue;
+      const g = 0.5 + 1.2 * (1 - phase);
+      splatAdd(px, py, pz, 0, 0.35 * g, 0.85 * g, 1.0 * g);
+      continue;
+    }
+    const wx = F[0] * nx + U[0] * ny + S[0] * nz, wy = F[1] * nx + U[1] * ny + S[1] * nz, wz = F[2] * nx + U[2] * ny + S[2] * nz;
+    const m = HM[i], b = MAT[m];
+    let em = [0, 0, 0];
+    if (m === 5) em = [2.2 * eyeOn + 0.05, 1.4 * eyeOn + 0.05, 0.3 * eyeOn];
+    if (m === 6) em = [1.2 * roar * E, 0.35 * roar * E, 0.1 * roar * E];
+    const col = shade(px, py, pz, wx, wy, wz, b[0], b[1], b[2], E, t, em);
+    splatSolid(px, py, pz, HSP[i] * sc, col[0], col[1], col[2]);
+  }
+  if (!solid) return;
+  const L = (x, y, z) => [C[0] + (F[0] * x + U[0] * y + S[0] * z) * sc, C[1] + (F[1] * x + U[1] * y + S[1] * z) * sc, C[2] + (F[2] * x + U[2] * y + S[2] * z) * sc];
+  for (const sd of [1, -1]) {
+    const ep = L(0.42, 0.13, 0.27 * sd);
+    splatAdd(ep[0], ep[1], ep[2], 0.12, 1.0 * eyeOn, 0.6 * eyeOn, 0.15 * eyeOn);
+    for (let k = 0; k < 60; k++) {
+      const q = k / 59, tt = t * (1 + 0.2 * sd);
+      const p = L(0.95 - 2.6 * q, -0.05 - 0.35 * q + 0.22 * Math.sin(6 * q - 3.5 * tt), (0.17 + 0.5 * q + 0.22 * Math.sin(5 * q - 2.7 * tt)) * sd);
+      const g = (1 - q * 0.7) * (0.5 + 0.6 * E);
+      splatAdd(p[0], p[1], p[2], 0.025, 0.4 * g, 0.9 * g, 1.0 * g);
+    }
+    for (let n = 0; n < 4; n++) for (let k = 0; k < 14; k++) {
+      const q = k / 13;
+      const p = L(0.55 - 0.3 * n * 0.25 - 0.4 * q, -0.32 - 0.55 * q + 0.05 * Math.sin(t * 3 + n), (0.06 + 0.05 * n) * sd + 0.1 * Math.sin(4 * q - 2 * t + n) * sd);
+      splatAdd(p[0], p[1], p[2], 0.03, 0.25 * (1 - q), 0.7 * (1 - q), 1.0 * (1 - q));
+    }
+  }
+  for (let n = 0; n < 34; n++) {
+    const a = (n / 33 - 0.5) * 2.6, base = L(-0.3, 0.25 * Math.cos(a) + 0.05, 0.3 * Math.sin(a));
+    for (let k = 0; k < 16; k++) {
+      const q = k / 15, fl = Math.sin(t * 5 + n * 1.7 + q * 4);
+      const p = [base[0] - F[0] * q * 1.6 + U[0] * (0.25 * q + 0.12 * fl * q) + S[0] * Math.sin(a) * q * 0.4,
+                 base[1] - F[1] * q * 1.6 + U[1] * (0.25 * q + 0.12 * fl * q) + S[1] * Math.sin(a) * q * 0.4,
+                 base[2] - F[2] * q * 1.6 + U[2] * (0.25 * q + 0.12 * fl * q) + S[2] * Math.sin(a) * q * 0.4];
+      const g = (1 - q) * (0.35 + 0.5 * E);
+      splatAdd(p[0], p[1], p[2], 0.05, (0.25 + 0.4 * q) * g, (0.75 - 0.4 * q) * g, 1.0 * g);
+    }
+  }
+  if (t > 23.3 && t < 24.4) {
+    const mp = L(1.0, -0.15, 0), ch = smooth(23.3, 24.15, t);
+    splatAdd(mp[0], mp[1], mp[2], 0.15 + 0.35 * ch, 1.0 * ch * 2, 0.95 * ch * 2, 0.85 * ch * 2);
+    for (let k = 0; k < 400; k++) {
+      const a = hash1(k + 9.1) * 6.283, b = hash1(k + 9.2) * 3.14, life = ((t * 1.6 + hash1(k + 9.3)) % 1);
+      const rr = (1 - life) * 3;
+      splatAdd(mp[0] + Math.cos(a) * Math.sin(b) * rr, mp[1] + Math.cos(b) * rr, mp[2] + Math.sin(a) * Math.sin(b) * rr, 0, 0.4 * life * ch, 0.85 * life * ch, 1.0 * life * ch);
+    }
+  }
+}
+
+function particles(t, E) {
+  for (const d of DUST) {
+    const y = (d[1] + t * 0.15 * (0.3 + d[3])) % 10, x = d[0] + Math.sin(t * 0.3 + d[3] * 9) * 0.3, z = d[2];
+    const near = 1 / (1 + (Math.hypot(x, z) / 4) ** 2);
+    const g = (0.05 + 0.25 * near * E) * (0.5 + 0.5 * Math.sin(t * 2 + d[3] * 40));
+    splatAdd(x, y, z, 0, 0.5 * g, 0.7 * g, 1.0 * g);
+  }
+  const vI = smooth(3.5, 8, t) * (1 - smooth(10.4, 12, t)) + 0.35 * smooth(15, 18, t) * (1 - smooth(24.2, 25, t));
+  if (vI > 0.01) for (const v of VORTEX) {
+    const life = (t * 0.16 * v[3] + v[2]) % 1;
+    const rr = v[1] * Math.pow(1 - life, 0.8) + 0.2, ang = v[0] + t * (0.6 + 2.2 / (rr + 0.4)) * v[3];
+    const y = 0.05 + life * life * 9;
+    const g = vI * Math.sin(Math.PI * life) * 0.55;
+    splatAdd(rr * Math.cos(ang), y, rr * Math.sin(ang), 0, 0.3 * g, 0.75 * g, 1.0 * g);
+  }
+  if (t > 9.2 && t < 15.8) {
+    for (const c of CONV) {
+      const s = c[0], [st] = formation(s, t), t0 = st - 1.4, q = (t - t0) / 1.4;
+      if (q <= 0 || q >= 1) continue;
+      const i = Math.round(s * (NS - 1)); computeBodyOnce(t);
+      const th = c[1], r = BRAD[i], Nx = BN[i * 3], Ny = BN[i * 3 + 1], Nz = BN[i * 3 + 2], Sx = BS[i * 3], Sy = BS[i * 3 + 1], Sz = BS[i * 3 + 2];
+      const tx = BX[i] + (Nx * Math.cos(th) + Sx * Math.sin(th)) * r, ty = BY[i] + (Ny * Math.cos(th) + Sy * Math.sin(th)) * r, tz = BZ[i] + (Nz * Math.cos(th) + Sz * Math.sin(th)) * r;
+      const sa = c[2] + t * 1.5, sr = c[3] * (1 - q);
+      const e = q * q * (3 - 2 * q);
+      const x = Math.cos(sa) * sr * (1 - e) + tx * e, y = (c[4] * 9 * (1 - e)) + ty * e, z = Math.sin(sa) * sr * (1 - e) + tz * e;
+      const g = 0.6 * Math.sin(Math.PI * q) + 0.3;
+      splatAdd(x, y, z, 0, 0.4 * g, 0.85 * g, 1.0 * g);
+    }
+  }
+  if (t > 15) {
+    computeBodyOnce(t);
+    const aI = smooth(15, 18, t) * (0.4 + 0.8 * E);
+    for (const a of AURA) {
+      const i = Math.round(a[0] * (NS - 1)), [, so] = formation(a[0], t);
+      if (t < so) continue;
+      const life = (t * 0.5 * a[3] + a[2]) % 1, th = a[1], r = BRAD[i] + life * 0.7;
+      const Nx = BN[i * 3], Ny = BN[i * 3 + 1], Nz = BN[i * 3 + 2], Sx = BS[i * 3], Sy = BS[i * 3 + 1], Sz = BS[i * 3 + 2];
+      const x = BX[i] + (Nx * Math.cos(th) + Sx * Math.sin(th)) * r, y = BY[i] + (Ny * Math.cos(th) + Sy * Math.sin(th)) * r + life * 0.5, z = BZ[i] + (Nz * Math.cos(th) + Sz * Math.sin(th)) * r;
+      const g = aI * (1 - life) * 0.4;
+      splatAdd(x, y, z, 0, (0.3 + 0.5 * life) * g, (0.85 - 0.4 * life) * g, 1.0 * g);
+    }
+  }
+  const tb = t - 24.2;
+  if (tb > 0 && tb < 5) {
+    const hp = [BX[0], BY[0], BZ[0]];
+    const R = tb * 9;
+    const sI = Math.exp(-tb * 1.2) * 0.5;
+    for (const s of SHELL) splatAdd(hp[0] + s[0] * R, hp[1] + s[1] * R, hp[2] + s[2] * R, 0.08, 0.6 * sI, 0.9 * sI, 1.0 * sI);
+    for (let k = 0; k < 220; k++) {
+      const a = k / 220 * 6.283, rr = tb * 7;
+      const g = Math.exp(-tb * 0.9) * 0.9;
+      splatAdd(Math.cos(a) * rr, 0.05, Math.sin(a) * rr, 0.15, 0.5 * g, 0.85 * g, 1.0 * g);
+    }
+    for (const b of BURST) {
+      const sp = b[3], d = sp * (1 - Math.exp(-tb * 1.4)) / 1.4;
+      const x = hp[0] + b[0] * d, y = hp[1] + b[1] * d - 0.5 * tb * tb * 0.6, z = hp[2] + b[2] * d;
+      const life = Math.min(1, tb / (1.5 + 2.5 * b[4]));
+      const g = (1 - life) * 1.1;
+      const hot = Math.max(0, 1 - tb * 1.5);
+      splatAdd(x, y, z, 0, (0.4 + 0.6 * hot) * g, (0.8 + 0.2 * hot) * g, 1.0 * g);
+    }
+  }
+}
+let bodyStamp = -1;
+function computeBodyOnce(t) { if (bodyStamp !== t) { computeBody(t); bodyStamp = t; } }
+
+function stones(t, E) {
+  const rune = smooth(4, 8, t) * (1 - 0.5 * smooth(11, 14, t)) + smooth(23.5, 24.2, t);
+  for (const p of STONES) {
+    const [x, y, z, nx, ny, nz, yy, k, ss] = p;
+    const lx = -x, ly = 2.2 - y, lz = -z, ll = Math.hypot(lx, ly, lz);
+    const dif = Math.max(0, (nx * lx + ny * ly + nz * lz) / ll) * (0.15 + 2.2 * E) / (1 + (ll / 5) ** 2);
+    const tex = 0.6 + 0.4 * vnoise(yy * 6 + k, ss * 9);
+    let cr = 0.14 * tex * (0.15 + dif), cg = 0.13 * tex * (0.15 + dif), cb = 0.17 * tex * (0.2 + dif);
+    const glyph = (Math.abs(ss) < 0.12) && (((yy * 5) | 0) % 2 === 0) && yy > 0.4 && yy < 2.0;
+    if (glyph) { cr += 0.2 * rune; cg += 0.6 * rune; cb += 1.0 * rune; }
+    splatSolid(x, y, z, 0.075, cr, cg, cb);
+  }
+}
+
+function runes(t, E) {
+  const on = smooth(4.5, 8, t) * (1 - 0.4 * smooth(11, 14, t)) + 0.6 * smooth(23.5, 24.3, t);
+  if (on < 0.02) return;
+  const rings = [[1.4, 26, 0.5], [2.6, 46, -0.35], [3.8, 64, 0.22]];
+  rings.forEach(([rad, n, sp], ri) => {
+    const vis = smooth(4.5 + ri * 0.9, 6 + ri * 0.9, t);
+    for (let i = 0; i < n; i++) {
+      const a = i / n * 6.283 + t * sp;
+      const ch = CHARS.indexOf(RUNES[(i * 7 + ri * 3) % RUNES.length]);
+      const g = on * vis * (0.7 + 0.3 * Math.sin(t * 4 + i));
+      overlay(Math.cos(a) * rad, 0.02, Math.sin(a) * rad, ch, 0.35 * g, 0.85 * g, 1.0 * g);
+    }
+  });
+}
+
+const CODE = (() => {
+  const src = document.getElementById("main").textContent;
+  const start = src.indexOf("function helix");
+  return src.slice(start).split("\n").filter(l => !l.trim().startsWith("//")).map(l => l.replace(/\s+$/, ""));
+})();
+const KW = new Set(["function", "const", "let", "return", "for", "if", "else", "of", "new", "Math", "continue", "while"]);
+
+function drawPanel(t, fps, E) {
+  const top = SH + 14;
+  ctx.fillStyle = "#050507"; ctx.fillRect(0, SH, W, H - SH);
+  ctx.font = "13px Menlo, Consolas, monospace"; ctx.textBaseline = "top";
+  const phase = t < 4 ? "dormant" : t < 10 ? "gathering" : t < 16 ? "manifesting" : t < 23 ? "ascending" : t < 27 ? "awakened" : "aftermath";
+  ctx.fillStyle = "#77737f";
+  ctx.fillText(`phase     ${phase}`, 10, SH - 58);
+  ctx.fillText(`energy    ${Math.round(Math.min(E, 1.6) / 1.6 * 100)}%`, 10, SH - 42);
+  ctx.fillText(`seal      ${t < 4.5 ? 0 : Math.min(3, 1 + Math.floor((t - 4.5) / 0.9))}/3`, 10, SH - 26);
+  ctx.fillStyle = "#aeacb6"; ctx.fillText("Nzsqh.html", 10, top);
+  ctx.fillStyle = "#6c6a76"; ctx.textAlign = "right"; ctx.fillText(`running · ${fps} fps`, W - 10, top); ctx.textAlign = "left";
+  ctx.fillStyle = "#26252f"; ctx.fillRect(0, top + 22, W, 1);
+  let left = Math.floor(t * 44); const lines = [];
+  for (const l of CODE) { if (left <= 0) break; lines.push(l.slice(0, left)); left -= l.length + 1; }
+  const first = Math.max(0, lines.length - 9);
+  ctx.font = "14px Menlo, Consolas, monospace";
+  lines.slice(first).forEach((l, i) => {
+    const y = top + 32 + i * 24;
+    ctx.fillStyle = "#45434f"; ctx.fillText(String(first + i + 1).padStart(3), 8, y);
+    let x = 46;
+    for (const w of l.split(/(\W)/)) {
+      if (!w) continue;
+      ctx.fillStyle = KW.has(w) ? "#6fd0ff" : /^\d/.test(w) ? "#8fa8e8" : (w === '"' ? "#e8c878" : "#a9a7b4");
+      ctx.fillText(w, x, y); x += ctx.measureText(w).width;
+    }
+    if (i === lines.slice(first).length - 1 && Math.floor(t * 3) % 2 === 0) { ctx.fillStyle = "#6fd0ff"; ctx.fillRect(x + 2, y + 1, 8, 16); }
+  });
+}
+
+function render(t, fps) {
+  const E = energy(t);
+  CAM = camera(t);
+  bodyStamp = -1;
+  background(t, E);
+  stones(t, E);
+  if (t >= 10.4) { computeBodyOnce(t); renderDragon(t, E); }
+  particles(t, E);
+  runes(t, E);
+  let flash = 0;
+  if (t > 24.2 && t < 24.6) flash = 1.3 * (1 - (t - 24.2) / 0.4);
+  if (t > 10.3 && t < 10.6) flash = Math.max(flash, 0.5 * (1 - (t - 10.3) / 0.3));
+  const fade = smooth(0, 1.2, t) * (1 - smooth(DURATION - 1.2, DURATION, t));
+  let srcIdx = null;
+  const tb = t - 24.2;
+  if (tb > 0 && tb < 0.8) {
+    const h = [BX[0], BY[0], BZ[0]], dx = h[0] - CAM.e[0], dy = h[1] - CAM.e[1], dz = h[2] - CAM.e[2];
+    const zc = dx * CAM.f[0] + dy * CAM.f[1] + dz * CAM.f[2];
+    const hx = (W / 2 + CAM.F * (dx * CAM.r[0] + dy * CAM.r[1] + dz * CAM.r[2]) / zc) / CW, hy = (CYC - CAM.F * (dx * CAM.u[0] + dy * CAM.u[1] + dz * CAM.u[2]) / zc) / CH;
+    const wr = tb * 170, amp = 3 * (1 - tb / 0.8);
+    srcIdx = new Int32Array(N);
+    for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+      const ddx = cx - hx, ddy = (cy - hy) * CH / CW, rr = Math.hypot(ddx, ddy) + 1e-6;
+      const push = amp * Math.exp(-((rr - wr) / 7) ** 2);
+      const sx = Math.min(COLS - 1, Math.max(0, Math.round(cx - ddx / rr * push))), sy = Math.min(ROWS - 1, Math.max(0, Math.round(cy - ddy / rr * push * CW / CH)));
+      srcIdx[cy * COLS + cx] = sy * COLS + sx;
+    }
+  }
+  const data = img.data;
+  data.fill(0);
+  for (let k = 3; k < data.length; k += 4) data[k] = 255;
+  const nr = RAMP.length - 1;
+  for (let cy = 0; cy < ROWS; cy++) for (let cx = 0; cx < COLS; cx++) {
+    const k0 = cy * COLS + cx, k = srcIdx ? srcIdx[k0] : k0;
+    let r = SR[k] + AR[k] + flash, g = SG[k] + AG[k] + flash, b = SB[k] + AB[k] + flash * 1.05;
+    let lum = Math.max(r, g, b);
+    let ch;
+    if (OV[k] >= 0 && Math.max(OR[k], OG[k], OB[k]) > lum * 0.5) { ch = OV[k]; r = OR[k] * 1.6; g = OG[k] * 1.6; b = OB[k] * 1.6; lum = 1; }
+    else {
+      const solid = Z[k] < 899;
+      let lv = Math.floor(Math.pow(Math.min(lum, 1.4) / 1.4, 0.62) * nr + (NOISE[k] - 0.5) * 3);
+      if (solid && lum > 0.03) lv = Math.max(lv, 4);
+      if (lum < 0.035 && !solid) { if (NOISE[k] > 0.985) { ch = 1; r = g = b = 0.06; } else continue; }
+      else ch = Math.min(nr, Math.max(0, lv));
+      if (ch === 0) continue;
+    }
+    r *= 1.45 * fade; g *= 1.45 * fade; b *= 1.45 * fade;
+    const R8 = 255 * (1 - Math.exp(-1.3 * r)), G8 = 255 * (1 - Math.exp(-1.3 * g)), B8 = 255 * (1 - Math.exp(-1.3 * b));
+    const a = atlas[ch], ox = cx * CW, oy = cy * CH;
+    for (let py = 0; py < CH; py++) {
+      let o = ((oy + py) * W + ox) * 4;
+      for (let px = 0; px < CW; px++, o += 4) {
+        const al = a[py * CW + px];
+        if (al > 0) { data[o] = R8 * al; data[o + 1] = G8 * al; data[o + 2] = B8 * al; }
+      }
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+  ctx.putImageData(img, 0, 0);
+  sctx.clearRect(0, 0, 180, 248); sctx.drawImage(canvas, 0, 0, W, SH, 0, 0, 180, 248);
+  tctx.clearRect(0, 0, 60, 83); tctx.drawImage(small, 0, 0, 60, 83);
+  ctx.globalCompositeOperation = "lighter";
+  ctx.imageSmoothingEnabled = true;
+  ctx.globalAlpha = 0.55; ctx.drawImage(small, 0, 0, 180, 248, 0, 0, W, SH);
+  ctx.globalAlpha = 0.45; ctx.drawImage(tiny, 0, 0, 60, 83, 0, 0, W, SH);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+  drawPanel(t, fps, E);
+}
+
+let paused = false, t0 = performance.now(), pauseAt = 0, last = performance.now(), fpsAvg = 30;
+window.renderAt = (t) => { window.__fixed = true; render(t, 30); };
+function loop(now) {
+  if (window.__fixed) return;
+  const dt = now - last; last = now; fpsAvg = fpsAvg * 0.95 + (1000 / Math.max(dt, 1)) * 0.05;
+  if (!paused) {
+    const t = ((now - t0) / 1000) % DURATION;
+    render(t, Math.round(fpsAvg));
+  }
+  requestAnimationFrame(loop);
+}
+document.addEventListener("keydown", e => {
+  if (e.code === "Space") { paused = !paused; if (paused) pauseAt = performance.now(); else t0 += performance.now() - pauseAt; e.preventDefault(); }
+});
+canvas.addEventListener("click", () => { t0 = performance.now(); paused = false; });
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
