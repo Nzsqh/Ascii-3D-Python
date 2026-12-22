@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gift Box</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #stage{height:100vh;width:calc(100vh*9/16);max-width:100vw;max-height:calc(100vw*16/9);display:block;background:#000}
+  #bar{position:fixed;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;
+       font:13px/1 system-ui,sans-serif;color:#f6d8d2;background:rgba(20,6,12,.72);border:1px solid rgba(255,170,190,.25);
+       border-radius:999px;padding:6px 8px;transition:opacity .4s;backdrop-filter:blur(6px)}
+  #bar.hide{opacity:0;pointer-events:none}
+  #bar button{font:inherit;color:#ffe9e4;background:rgba(255,120,150,.16);border:1px solid rgba(255,160,180,.35);
+       border-radius:999px;padding:7px 13px;cursor:pointer}
+  #bar button:hover{background:rgba(255,120,150,.3)}
+  #bar button:disabled{opacity:.45;cursor:default}
+  #time{min-width:84px;text-align:center;font-variant-numeric:tabular-nums;opacity:.85}
+</style>
+</head>
+<body>
+<canvas id="stage" width="1080" height="1920"></canvas>
+<div id="bar">
+  <button id="play">Pause</button>
+  <button id="replay">Replay</button>
+  <span id="time">0:00 / 1:00</span>
+  <button id="rec">Export video</button>
+</div>
+<script>
+// grid: 90 x 96 characters
+const W = 1080, H = 1920, CW = 12, CH = 20, COLS = 90, ROWS = 96, N = COLS * ROWS;
+const DURATION = 60;
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const scene = document.createElement('canvas'); scene.width = W; scene.height = H;
+const sctx = scene.getContext('2d');
+const glowA = document.createElement('canvas'); glowA.width = W / 4; glowA.height = H / 4;
+const gA = glowA.getContext('2d');
+const glowB = document.createElement('canvas'); glowB.width = W / 12; glowB.height = H / 12;
+const gB = glowB.getContext('2d');
+const HAS_FILTER = typeof gA.filter === 'string';
+
+const bch = new Array(N).fill(' ');
+const bR = new Float32Array(N), bG = new Float32Array(N), bB = new Float32Array(N);
+const bA = new Float32Array(N), bZ = new Float32Array(N);
+function clearGrid() { bch.fill(' '); bA.fill(0); bZ.fill(-1e9); }
+
+const OFFY = -9;
+function put(x, y, ch, col, a = 1, z = 0) {
+  x = Math.floor(x); y = Math.floor(y) + OFFY;
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS || a <= 0.01 || ch === ' ') return;
+  const i = y * COLS + x;
+  if (z < bZ[i]) return;
+  bZ[i] = z; bch[i] = ch; bR[i] = col[0]; bG[i] = col[1]; bB[i] = col[2]; bA[i] = Math.min(1, a);
+}
+const putPx = (px, py, ch, col, a, z) => put(px / CW, py / CH, ch, col, a, z);
+function block(x, y, z) {
+  y += OFFY;
+  if (x < 0 || y < 0 || x >= COLS || y >= ROWS) return;
+  const i = y * COLS + x;
+  if (z > bZ[i] && (bA[i] <= 0.01 || bZ[i] < 5)) { bZ[i] = z; bch[i] = ' '; bA[i] = 0; }
+}
+function blockSprite(sprite, ox, oy, z) {
+  sprite.forEach((row, r) => {
+    const a = row.search(/\S/), b = row.length - 1 - [...row].reverse().join('').search(/\S/);
+    if (a < 0) return;
+    for (let c = a; c <= b; c++) block(ox + c, oy + r, z);
+  });
+}
+
+// math
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const ph = (t, a, b) => clamp((t - a) / (b - a), 0, 1);
+const ease = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+const easeIO = x => { x = clamp(x, 0, 1); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const easeOut = x => 1 - Math.pow(1 - clamp(x, 0, 1), 3);
+const lerp = (a, b, w) => a + (b - a) * w;
+const mix = (c1, c2, w) => [lerp(c1[0], c2[0], w), lerp(c1[1], c2[1], w), lerp(c1[2], c2[2], w)];
+const scale = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+function hash(x, y, s = 0) {
+  let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 982451653)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function rng(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function slopeChar(dx, dy) {
+  const a = ((Math.atan2(-dy, dx) * 180 / Math.PI) + 180) % 180;
+  if (a < 22.5 || a >= 157.5) return '-';
+  if (a < 67.5) return '/';
+  if (a < 112.5) return '|';
+  return '\\';
+}
+function polyline(pts, colFn, aFn, z, step = 0.7) {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+    const dx = x1 - x0, dy = y1 - y0;
+    const len = Math.hypot(dx / CW, dy / CH);
+    const n = Math.max(1, Math.ceil(len / step));
+    const ch = slopeChar(dx, dy);
+    for (let k = 0; k < n; k++) {
+      const u = k / n, f = (i + u) / (pts.length - 1);
+      put((x0 + dx * u) / CW, (y0 + dy * u) / CH, ch, colFn(f), aFn(f), z);
+    }
+  }
+}
+
+// colors
+const P = {
+  cream: [255, 236, 214], creamDim: [200, 170, 150], pink: [255, 150, 175], rose: [255, 110, 145],
+  red: [225, 35, 70], deep: [150, 15, 45], wine: [105, 12, 38], blush: [255, 125, 150],
+  boxRed: [210, 40, 75], boxDark: [125, 20, 48], boxPat: [255, 165, 185], ribbon: [255, 230, 210],
+  stem: [110, 160, 115], leaf: [135, 190, 135], gold: [255, 205, 150], star: [255, 228, 220],
+  hair: [222, 140, 128], hairDim: [170, 95, 92], skin: [255, 228, 210], eye: [255, 95, 135],
+  dress: [255, 140, 168], dressDim: [205, 85, 120], cat: [255, 240, 230], catDim: [215, 190, 185], catEye: [255, 200, 120],
+};
+
+const R0 = rng(7);
+const STARS = Array.from({ length: 230 }, () => ({
+  x: Math.floor(R0() * COLS), y: Math.floor(R0() * ROWS * 0.95) + 9, p: R0() * 6.28, s: 0.6 + R0() * 1.8,
+  big: R0() < 0.18, warm: R0() < 0.35,
+}));
+const RISERS = Array.from({ length: 140 }, () => ({ x: R0(), d: R0(), s: 0.5 + R0(), p: R0() * 6.28, c: R0() }));
+const HEARTS = Array.from({ length: 18 }, (_, i) => ({
+  x: 4 + R0() * 80, t0: 48.3 + i * 0.62 + R0() * 0.4, sp: 3.2 + R0() * 2.6, ph: R0() * 6.28,
+  big: R0() < 0.45, col: R0() < 0.5 ? 'red' : (R0() < 0.5 ? 'pink' : 'rose'),
+}));
+const GLINTS = Array.from({ length: 260 }, () => ({ x: R0() * COLS, y: 28 + R0() * 70, p: R0() * 6.28, s: 1 + R0() * 2.5, c: R0() }));
+const PETALS = Array.from({ length: 12 }, () => ({ r: Math.floor(R0() * 6), t0: 51 + R0() * 8, dx: R0() - 0.5, p: R0() * 6.28 }));
+
+// the box
+const C = 45, BX0 = 31, BX1 = 59, BY0 = 70, BY1 = 85, D = 5, RISE = 3;
+const TILE = ["  .   ", "     '", ".  :  ", "      ", "   .  ", " '    "];
+const ribV = (y, t) => y > lerp(55, BY1 + 2, easeIO(ph(t, 12.0, 14.6)));
+const ribH = (x, t) => Math.abs(x - C) >= lerp(0, 26, easeIO(ph(t, 12.5, 14.8)));
+
+function boxReveal(t) { return ph(t, 0.6, 4.2); }
+function rv(x, y, t) {
+  const p = boxReveal(t);
+  if (p >= 1) return 1;
+  const h = hash(x, y, 7);
+  if (h > p) return 0;
+  return (p - h) < 0.06 ? 2 : 1;
+}
+function putR(x, y, ch, col, a, z, t) {
+  const r = rv(x, y, t);
+  if (!r) return;
+  if (r === 2) put(x, y, '*', P.cream, 1, z + 1);
+  else put(x, y, ch, col, a, z);
+}
+
+function drawBoxBody(t, light) {
+  const pulse = 0.9 + 0.1 * Math.sin(t * 2.1);
+  for (let y = BY0; y <= BY1; y++) for (let x = BX0; x <= BX1; x++) {
+    let ch, col = P.boxRed, a = 1;
+    if (x === BX0 || x === BX1) { ch = '|'; }
+    else if (y === BY1) { ch = '_'; }
+    else if (y === BY0) { ch = '-'; col = mix(P.boxRed, P.cream, 0.25); }
+    else if (Math.abs(x - C) <= 1 && ribV(y, t)) { ch = x === C ? ':' : '|'; col = P.ribbon; }
+    else if ((y === 77 || y === 78) && ribH(x, t)) { ch = '='; col = P.ribbon; }
+    else {
+      ch = TILE[(y - BY0) % 6][(x - BX0) % 6];
+      col = mix(P.boxPat, P.boxRed, 0.4); a = 0.75 * pulse;
+      if (ch === ' ' && hash(x, y, 3) < 0.25) { ch = '.'; col = P.boxDark; a = 0.7; }
+    }
+    putR(x, y, ch, col, a, 10, t);
+  }
+  for (let k = 1; k <= D; k++) {
+    const lift = Math.round(k * RISE / D);
+    const yT = BY0 - lift, yB = BY1 - lift;
+    for (let y = yT; y <= yB; y++) {
+      let ch, col = P.boxDark;
+      if (k === D) ch = '|';
+      else if (y === yT || y === yB) ch = '/';
+      else if (Math.abs(y - (77 - lift)) < 1 && ribH(BX1 + k, t)) { ch = '='; col = scale(P.ribbon, 0.75); }
+      else ch = (y + k) % 3 === 0 ? ';' : ((y + k) % 3 === 1 ? '.' : ' ');
+      putR(BX1 + k, y, ch, col, 0.9, 9, t);
+    }
+  }
+  for (let r = 1; r <= RISE; r++) {
+    const y = BY0 - r, sh = Math.round(r * D / RISE);
+    for (let x = BX0 + sh; x <= BX1 + sh; x++) {
+      let ch, col, a = 1;
+      if (r === RISE) { ch = '_'; col = P.boxDark; }
+      else if (x === BX0 + sh) { ch = '/'; col = P.boxRed; }
+      else { ch = hash(x, y, 9) < 0.5 ? ':' : '.'; col = mix(P.gold, P.pink, hash(x, y, 4)); a = 0.25 + 0.75 * light * (0.7 + 0.3 * Math.sin(t * 3 + x)); }
+      putR(x, y, ch, col, a, 8, t);
+    }
+  }
+  for (let x = 2; x < COLS - 2; x++) {
+    const d = Math.abs(x - C) / 44;
+    if (hash(x, 1, 5) < 0.55) put(x, 88, hash(x, 2, 5) < 0.5 ? '.' : '_', P.wine, (1 - d) * 0.8 * ease(ph(t, 1, 4)), -5);
+  }
+}
+
+const LID_W = (BX1 - BX0 + 3) + D, LID_H = RISE + 4, LID_OX = BX0 - 1, LID_OY = BY0 - 4 - RISE;
+function buildLid(t) {
+  const L = Array.from({ length: LID_H }, () => new Array(LID_W).fill(null));
+  const fw = BX1 - BX0 + 3;
+  for (let r = RISE; r < RISE + 4; r++) for (let c = 0; c < fw; c++) {
+    const wx = LID_OX + c, wy = LID_OY + r;
+    let ch, col = P.boxRed, a = 1;
+    if (c === 0 || c === fw - 1) ch = '|';
+    else if (r === RISE + 3) ch = '_';
+    else if (r === RISE) { ch = '='; col = mix(P.boxRed, P.cream, 0.3); }
+    else if (Math.abs(wx - C) <= 1 && ribV(wy, t)) { ch = wx === C ? ':' : '|'; col = P.ribbon; }
+    else { ch = TILE[(r + 2) % 6][c % 6]; col = mix(P.boxPat, P.boxRed, 0.4); a = 0.75; if (ch === ' ') ch = hash(c, r, 8) < 0.3 ? '.' : ' '; }
+    L[r][c] = [ch, col, a];
+  }
+  for (let r = 0; r < RISE; r++) {
+    const sh = Math.round((RISE - r) * D / RISE);
+    for (let c = sh; c < sh + fw; c++) {
+      const wx = LID_OX + c - sh;
+      let ch, col = mix(P.boxRed, P.pink, 0.35), a = 0.85;
+      if (r === 0) { ch = '_'; col = P.boxRed; a = 1; }
+      else if (c === sh) { ch = '/'; col = P.boxRed; a = 1; }
+      else if (Math.abs(wx - C) <= 1 && ribV(LID_OY + r - 6, t)) { ch = wx === C ? ':' : '/'; col = P.ribbon; a = 1; }
+      else if (r === 1 && ribH(wx, t)) { ch = '='; col = P.ribbon; a = 1; }
+      else { ch = (c + r) % 4 === 0 ? '.' : ' '; }
+      if (ch !== ' ') L[r][c] = [ch, col, a];
+    }
+  }
+  for (let k = 1; k <= D; k++) {
+    const lift = Math.round(k * RISE / D);
+    for (let r = RISE - lift; r <= RISE + 3 - lift; r++) {
+      const c = fw - 1 + k;
+      if (c >= LID_W || r < 0) continue;
+      const ch = k === D ? '|' : (r === RISE - lift || r === RISE + 3 - lift ? '/' : ';');
+      L[r][c] = [ch, P.boxDark, 0.9];
+    }
+  }
+  return L;
+}
+function drawGrid(L, ox, oy, ang, alpha, z, t, dissolve = 0) {
+  const h = L.length, w = L[0].length;
+  const pivX = ox, pivY = oy + h * CH;
+  const cs = Math.cos(ang), sn = Math.sin(ang);
+  const corners = [[0, 0], [w * CW, 0], [0, h * CH], [w * CW, h * CH]].map(([lx, ly]) => {
+    const dx = lx, dy = ly - h * CH;
+    return [pivX + dx * cs - dy * sn, pivY + dx * sn + dy * cs];
+  });
+  const minX = Math.floor(Math.min(...corners.map(c => c[0])) / CW) - 1, maxX = Math.ceil(Math.max(...corners.map(c => c[0])) / CW) + 1;
+  const minY = Math.floor(Math.min(...corners.map(c => c[1])) / CH) - 1, maxY = Math.ceil(Math.max(...corners.map(c => c[1])) / CH) + 1;
+  for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+    const px = (x + 0.5) * CW - pivX, py = (y + 0.5) * CH - pivY;
+    const lx = px * cs + py * sn, ly = -px * sn + py * cs + h * CH;
+    const c = Math.floor(lx / CW), r = Math.floor(ly / CH);
+    if (c < 0 || r < 0 || c >= w || r >= h || !L[r][c]) continue;
+    if (dissolve > 0 && hash(c, r, 21) < dissolve) continue;
+    const [ch, col, a] = L[r][c];
+    const gx = LID_OX + c, gy = LID_OY + r;
+    if (ang === 0 && dissolve === 0 && !rv(gx, gy, t)) continue;
+    if (ang === 0 && dissolve === 0 && rv(gx, gy, t) === 2) { put(x, y, '*', P.cream, 1, z + 1); continue; }
+    put(x, y, ch, col, a * alpha, z);
+  }
+  if (dissolve > 0) for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
+    if (!L[r][c]) continue;
+    const hv = hash(c, r, 21);
+    if (hv >= dissolve) continue;
+    const age = (dissolve - hv) * 6;
+    const lx = (c + 0.5) * CW, ly = (r + 0.5) * CH - h * CH;
+    const X = pivX + lx * cs - ly * sn + Math.sin(age * 3 + c) * 10;
+    const Y = pivY + lx * sn + ly * cs - age * 70;
+    putPx(X, Y, age < 0.6 ? '*' : '.', mix(P.cream, P.pink, hash(c, r, 2)), (1 - age / 3) * alpha, z + 2);
+  }
+}
+
+const BOW = [
+  " .--._        _.--. ",
+  "(     '-.  .-'     )",
+  " '.      'YY'     .' ",
+  "   '-..__.)(.__..-'  ",
+  "        /'  '\\       ",
+  "       / /  \\ \\      ",
+  "      '-'    '-'     ",
+];
+function drawBow(t) {
+  const u = easeIO(ph(t, 10.2, 12.4));
+  if (u >= 1) return;
+  const kx = C + 2, ky = 62;
+  const sx = 1 - u, a = 1 - ph(t, 11.4, 12.4);
+  for (let r = 0; r < BOW.length; r++) for (let c = 0; c < BOW[r].length; c++) {
+    const ch = BOW[r][c];
+    if (ch === ' ') continue;
+    const lx = c - 9.5, ly = r - 2;
+    const wob = Math.sin(t * 7 + r) * u * 0.6;
+    const x = kx + lx * sx + wob, y = ky + ly + u * 1.5;
+    const gx = Math.floor(kx + lx), gy = Math.floor(ky + ly);
+    const rvv = t < 4.5 ? rv(gx, gy, t) : 1;
+    if (!rvv) continue;
+    const isKnot = ch === 'Y' || ch === '(' && c > 8 && c < 12 || ch === ')' && c > 8 && c < 12;
+    put(x, y, rvv === 2 ? '*' : ch, isKnot ? P.cream : P.ribbon, a, 14);
+  }
+}
+function drawStrands(t) {
+  const u = ph(t, 10.6, 14.8);
+  if (u <= 0 || u >= 1) return;
+  const kx = (C + 2.5) * CW, ky = 62.5 * CH;
+  for (const side of [-1, 1]) {
+    const pts = [];
+    const len = 22 * easeOut(u * 1.6);
+    for (let k = 0; k <= len; k++) {
+      const x = kx + side * k * CW * 0.95 + side * u * 140;
+      const y = ky - u * 260 + Math.sin(k * 0.55 - t * 6 + side) * (6 + k * 1.2) + k * k * 0.35;
+      pts.push([x, y]);
+    }
+    if (pts.length > 1) polyline(pts, () => P.ribbon, f => (1 - ph(t, 13.2, 14.8)) * (1 - f * 0.5), 15);
+  }
+}
+
+// light coming out of the box
+function boxLight(t) { return ease(ph(t, 15.6, 18.6)) * (1 - 0.55 * ease(ph(t, 22, 32))) + 0.15 * ease(ph(t, 50, 55)); }
+function drawBeams(t, L) {
+  if (L <= 0.01) return;
+  const sx = (C + 3) * CW, sy = (BY0 - 1) * CH;
+  for (let y = BY0 - 3; y > BY0 - 40; y--) {
+    const up = (BY0 - 3 - y);
+    const half = 13 + up * 0.5;
+    for (let x = Math.floor(C + 3 - half); x <= C + 3 + half; x++) {
+      const dx = (x + 0.5) * CW - sx, dy = sy - (y + 0.5) * CH;
+      const a = Math.atan2(dx, dy);
+      const ray = 0.5 + 0.5 * Math.sin(a * 16 + Math.sin(t * 0.6) * 2 + Math.sin(a * 5 - t * 0.4));
+      const fall = Math.pow(1 - up / 37, 1.6);
+      const v = L * Math.pow(ray, 4) * fall * 0.55;
+      if (v < 0.06) continue;
+      const ch = Math.abs(a) < 0.12 ? '|' : (a > 0 ? '/' : '\\');
+      put(x, y, ch, mix(P.cream, P.pink, 0.3 + 0.4 * ray), v, 2);
+    }
+  }
+}
+function drawRisers(t, L) {
+  if (t < 15.5) return;
+  for (const r of RISERS) {
+    const period = 3.2 + r.s;
+    const age = ((t - 15.5) / period + r.d) % 1;
+    const life = t - 15.5 - r.d * period;
+    if (life < 0) continue;
+    const x = (C + 3 + (r.x - 0.5) * 26) * CW + Math.sin(t * r.s + r.p) * 14 * age;
+    const y = (BY0 - 2) * CH - age * (420 + 300 * r.s);
+    const a = Math.sin(age * Math.PI) * (0.4 + 0.6 * L) * (0.6 + 0.4 * Math.sin(t * 6 + r.p));
+    putPx(x, y, age < 0.3 ? '*' : (r.c < 0.5 ? '.' : '+'), r.c < 0.4 ? P.gold : P.pink, a, 3);
+  }
+}
+
+// roses
+const ROSES = [
+  { bx: 41, tx: 31, ty: 46, R: 6.6, red: true },
+  { bx: 44, tx: 43, ty: 35, R: 7.4, red: false },
+  { bx: 48, tx: 55, ty: 41, R: 6.8, red: true },
+  { bx: 51, tx: 63, ty: 52, R: 5.8, red: false },
+  { bx: 43, tx: 35, ty: 59, R: 5.2, red: false },
+  { bx: 50, tx: 52, ty: 59, R: 5.4, red: true },
+];
+ROSES.forEach((r, i) => { r.i = i; r.g0 = 20.2 + i * 0.75; r.b0 = 26.0 + i * 0.7; });
+
+function stemPoint(r, s, t) {
+  const by = (BY0 - 1) * CH, bx = (r.bx + 0.5) * CW;
+  const sway = Math.sin(t * 0.8 + r.i * 1.3) * 7 * ease(ph(t, 26, 30));
+  const tx = (r.tx + 0.5) * CW + sway, ty = (r.ty + 0.5) * CH;
+  const cx = bx + (tx - bx) * 0.12, cy = (by + ty) / 2 + 30;
+  const u = 1 - s;
+  return [u * u * bx + 2 * u * s * cx + s * s * tx, u * u * by + 2 * u * s * cy + s * s * ty];
+}
+function drawRose(r, t) {
+  const g = easeOut(ph(t, r.g0, r.g0 + 4.2));
+  if (g <= 0) return;
+  const pts = [];
+  const n = 40;
+  for (let k = 0; k <= n * g; k++) pts.push(stemPoint(r, k / n, t));
+  pts.push(stemPoint(r, g, t));
+  polyline(pts, f => mix(P.stem, P.leaf, f * 0.4), () => 0.9, 11, 0.6);
+  const leaves = [[0.45, 1], [0.68, -1]];
+  for (const [s, side] of leaves) {
+    const lg = ease((g - s - 0.05) / 0.15);
+    if (lg <= 0) continue;
+    const [lx, ly] = stemPoint(r, s, t);
+    const cx = Math.floor(lx / CW), cy = Math.floor(ly / CH);
+    const col = mix(P.stem, P.leaf, 0.7);
+    if (side > 0) { put(cx + 2, cy - 1, '_', col, lg, 12); put(cx + 3, cy - 1, '_', col, lg, 12); put(cx + 1, cy, '(', col, lg, 12); put(cx + 2, cy, '_', col, lg, 12); put(cx + 3, cy, '_', col, lg, 12); put(cx + 4, cy, '>', col, lg, 12); }
+    else { put(cx - 3, cy - 1, '_', col, lg, 12); put(cx - 2, cy - 1, '_', col, lg, 12); put(cx - 4, cy, '<', col, lg, 12); put(cx - 3, cy, '_', col, lg, 12); put(cx - 2, cy, '_', col, lg, 12); put(cx - 1, cy, ')', col, lg, 12); }
+  }
+  if (g < 0.82) return;
+  const b = easeIO(ph(t, r.b0, r.b0 + 5.0));
+  const appear = ease((g - 0.82) / 0.18);
+  const [hx, hy0] = stemPoint(r, 1, t);
+  const Rp = r.R * CW * lerp(0.32, 1, b) * appear;
+  const hy = hy0 - Rp * 0.55;
+  const narrow = lerp(0.55, 1, b);
+  const inner = r.red ? P.deep : [200, 50, 95];
+  const outer = r.red ? [255, 70, 95] : [255, 165, 190];
+  const x0 = Math.floor((hx - Rp * 1.3) / CW), x1 = Math.ceil((hx + Rp * 1.3) / CW);
+  const y0 = Math.floor((hy - Rp * 1.2) / CH), y1 = Math.ceil((hy + Rp * 1.2) / CH);
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const dx = ((x + 0.5) * CW - hx) / narrow, dy = ((y + 0.5) * CH - hy) / 0.8;
+    const rr = Math.hypot(dx, dy), th = Math.atan2(dy, dx);
+    const Rt = Rp * (1 + 0.13 * Math.sin(5 * th + r.i * 1.7) * b);
+    if (rr > Rt) continue;
+    const rn = rr / Rt;
+    const s = ((th / (2 * Math.PI) + rn * (1.1 + 0.9 * b) - t * 0.02 * b + r.i * 0.37) % 1 + 1) % 1;
+    let ch, a = 1, col;
+    if (rn < 0.16) { ch = '@'; col = inner; }
+    else if (s < 0.2 || rn > 0.86) {
+      ch = slopeChar(-Math.sin(th), Math.cos(th));
+      if (ch === '|') ch = dx < 0 ? '(' : ')';
+      col = mix(mix(inner, outer, Math.pow(rn, 0.7)), P.cream, rn > 0.86 ? 0.12 : 0);
+    } else if (s < 0.3 && rn < 0.6) { ch = '.'; col = mix(inner, outer, rn); a = 0.6; }
+    else continue;
+    put(x, y, ch, col, a * appear, 13 + rn);
+  }
+  const sx = Math.floor(hx / CW), sy = Math.floor((hy + Rp * 0.8) / CH);
+  put(sx - 1, sy, '\\', P.leaf, appear, 12.5); put(sx + 1, sy, '/', P.leaf, appear, 12.5); put(sx, sy, 'v', P.leaf, appear, 12.5);
+  r.head = [hx, hy, Rp];
+}
+
+// the girl and the cat
+const GIRL = [
+  "           _.-~~~~~-._           ",
+  "        .-'_.-~~~~~-._'-.        ",
+  "       / .'/  /  \\  \\'. \\       ",
+  "      / / / /      \\ \\ \\ \\      ",
+  "     | | / /        \\ \\ | |     ",
+  "     | |/  _.-.  .-._  \\| |     ",
+  "     | |  ( (o)  (o) )  | |     ",
+  "     | |   '--'  '--'   | |     ",
+  "     | | .     ,     .  | |     ",
+  "     | |\\      \\_/     /| |     ",
+  "     | | \\            / | |     ",
+  "     | |  '-._    _.-'  | |     ",
+  "    /  |      | |       |  \\   ",
+  "   /   |  _.-'   '-._  |   \\   ",
+  "  /   .-''    .@.    ''-.   \\  ",
+  " |   /   \\    '-'    /   \\   | ",
+  " |  |  |  \\         /  |  |  | ",
+  " |  |  |   |       |   |  |  | ",
+  "  \\ |  |   |  ~~~  |   |  | /  ",
+  "    |  |  /  ~   ~  \\  |  |    ",
+  "    (__) /  ~     ~  \\ (__)    ",
+  "        /  ~       ~  \\        ",
+  "       /  ~  .   .  ~  \\       ",
+  "      /  ~  .  *  .  ~  \\      ",
+  "     /  ~  .       .  ~  \\     ",
+  "    /  ~ .     *     . ~  \\    ",
+  "   /  ~.    .     .    .~  \\   ",
+  "  /__.~.__.-~-.__.-~-.__.~.__\\  ",
+];
+const GIRL_BLINK = {
+  6: "     | |  ( ,_,  ,_, )  | |     ",
+  7: "     | |                | |     ",
+};
+const CAT = [
+  "   /\\           /\\    ",
+  "  /  \\.-~~~~~-./  \\   ",
+  "  | /\\         /\\ |   ",
+  "  |/   .-.   .-.  \\|   ",
+  " (    ( o )_( o )    )  ",
+  " (  .  '-'   '-'  .  )  ",
+  "  \\ -=    .^.    =- /   ",
+  "   \\  =   'w'   =  /    ",
+  "    '-.._______..-'     ",
+  "     /  /       \\  \\    ",
+  "    /  /         \\  \\   ",
+  "   |  |     .     |  |  ",
+  "   |  |           |  |  ",
+  "   (__|___________|__)  ",
+];
+const CAT_BLINK = { 4: " (    ( - )_( - )    )  " };
+const GX0 = 1, GY0 = 59, KX0 = 62, KY0 = 73;
+
+function girlColor(r, c, ch) {
+  if (r <= 4) return ch === '~' && r <= 1 ? P.hairDim : P.hair;
+  if (r <= 11) {
+    if (c <= 8 || c >= 24) return P.hair;
+    if (r === 5) return P.hairDim;
+    if (ch === 'o') return P.eye;
+    if (r === 8 && ch === '.') return P.blush;
+    if (r === 9 && (ch === '_' || (ch === '\\' && c > 12 && c < 16) || (ch === '/' && c > 14 && c < 18))) return P.red;
+    return P.skin;
+  }
+  if (r === 12) return (c <= 5 || c >= 26) ? P.hair : P.skin;
+  if (r <= 17 && (c <= 3 || c >= 29)) return P.hair;
+  if (ch === '@') return P.red;
+  if (ch === '~' || ch === '*' || ch === '.') return P.cream;
+  if (r === 20 && (c <= 7 || c >= 24)) return P.skin;
+  return r >= 18 ? P.dress : P.dressDim;
+}
+function catColor(r, c, ch) {
+  if (r === 2 && (ch === '/' || ch === '\\') && c > 2 && c < 17) return P.pink;
+  if (ch === 'o') return P.catEye;
+  if (r === 6 && ch === '^') return P.rose;
+  if (r === 7 && ch === 'w') return P.rose;
+  if (ch === '=' || ch === '-' && r === 6) return P.catDim;
+  if (r === 5 && ch === '.') return P.blush;
+  return P.cat;
+}
+function cells(sprite, ox, oy, colorFn) {
+  const out = [];
+  sprite.forEach((row, r) => [...row].forEach((ch, c) => { if (ch !== ' ') out.push({ r, c, x: ox + c, y: oy + r, col: colorFn(r, c, ch) }); }));
+  return out;
+}
+const R1 = rng(99);
+function makeEmerge(list, start, spread, rows) {
+  list.forEach(p => {
+    p.arrive = start + (p.r / rows) * spread + R1() * 1.4;
+    p.sx = (C + 3 + (R1() - 0.5) * 18) * CW; p.sy = (BY0 - 2 + R1() * 2) * CH;
+    p.amp = (R1() - 0.3) * 260; p.tw = R1() * 6.28;
+  });
+  return list;
+}
+const GIRL_CELLS = makeEmerge(cells(GIRL, GX0, GY0, girlColor), 37.0, 3.4, GIRL.length);
+const CAT_CELLS = makeEmerge(cells(CAT, KX0, KY0, catColor), 39.0, 2.6, CAT.length);
+
+function blinkOn(t, period, offset) { const m = (t + offset) % period; return m > period - 0.16; }
+function drawFigure(list, sprite, blinkRows, blink, t, z) {
+  for (const p of list) {
+    const fly = 1.7;
+    const u = ph(t, p.arrive - fly, p.arrive);
+    if (u <= 0) continue;
+    const ch = blink && blinkRows[p.r] !== undefined ? (blinkRows[p.r][p.c] || ' ') : sprite[p.r][p.c];
+    if (u < 1) {
+      const e = easeIO(u);
+      const tx = (p.x + 0.5) * CW, ty = (p.y + 0.5) * CH;
+      const mx = lerp(p.sx, tx, e) + Math.sin(e * Math.PI) * p.amp;
+      const my = lerp(p.sy, ty, e) - Math.sin(e * Math.PI) * 180;
+      putPx(mx, my, e < 0.5 ? '*' : '+', mix(P.gold, P.pink, Math.sin(p.tw + t * 5) * 0.5 + 0.5), 0.9, 40);
+      continue;
+    }
+    const a = ease((t - p.arrive) / 0.5);
+    if (ch !== ' ') put(p.x, p.y, ch, p.col, a, z);
+  }
+  if (blink && t > (sprite === GIRL ? 43 : 44.5)) for (const r in blinkRows) {
+    const row = blinkRows[r];
+    for (let c = 0; c < row.length; c++) {
+      if (row[c] === ' ') continue;
+      const base = sprite[r][c] || ' ';
+      if (base !== ' ') continue;
+      const ox = sprite === GIRL ? GX0 : KX0, oy = sprite === GIRL ? GY0 : KY0;
+      put(ox + c, oy + +r, row[c], sprite === GIRL ? (c > 8 && c < 24 ? P.hairDim : P.hair) : P.cat, 1, z + 0.5);
+    }
+  }
+}
+function drawHair(t) {
+  const a = ease(ph(t, 40.5, 42.5));
+  if (a <= 0) return;
+  for (const side of [-1, 1]) {
+    for (let k = 0; k < 9; k++) {
+      const r = 3 + k;
+      const sx = (GX0 + (side < 0 ? 5 : 27) + 0.5) * CW, sy = (GY0 + r + 0.5) * CH;
+      const len = 8 + k * 0.9;
+      const pts = [];
+      for (let j = 0; j <= len; j++) {
+        const sw = Math.sin(t * 1.5 + j * 0.33 + k * 0.7) * j * 1.1 + Math.sin(t * 0.7 + k) * j * 0.6;
+        pts.push([sx + side * (j * 2.2 + k * 0.6) + sw, sy + j * CH * 0.95]);
+      }
+      polyline(pts, f => mix(P.hair, P.hairDim, f), f => a * (1 - f * 0.55), 18, 0.8);
+    }
+  }
+}
+function drawTail(t) {
+  const a = ease(ph(t, 42.0, 43.8));
+  if (a <= 0) return;
+  let x = (KX0 + 19.5) * CW, y = (KY0 + 12.5) * CH;
+  const pts = [[x, y]];
+  for (let k = 0; k < 16; k++) {
+    const ang = -0.55 - k * 0.13 + 0.45 * Math.sin(t * 2.2 - k * 0.32);
+    x += Math.cos(ang) * 12; y += Math.sin(ang) * 16;
+    pts.push([x, y]);
+  }
+  polyline(pts, f => mix(P.cat, P.catDim, f * 0.5), () => a, 19, 0.6);
+  polyline(pts.map(([px, py]) => [px + 9, py]), () => P.catDim, f => a * (1 - f) * 0.6, 18.5, 0.8);
+  put(x / CW, y / CH, '~', P.cat, a, 19.5);
+}
+
+// stars, moon, hearts
+function drawStars(t, k) {
+  for (const s of STARS) {
+    const tw = Math.pow(Math.max(0, Math.sin(t * s.s + s.p)), 3);
+    const a = (0.18 + 0.82 * tw) * k;
+    const ch = s.big && tw > 0.7 ? '*' : s.big ? '+' : (tw > 0.85 ? '+' : '.');
+    put(s.x, s.y, ch, s.warm ? P.pink : P.star, a, -100);
+  }
+}
+function drawMoon(t) {
+  const a = ease(ph(t, 1.5, 5));
+  if (a <= 0) return;
+  const mx = 72, my = 22, R = 6.5;
+  for (let y = my - 7; y <= my + 7; y++) for (let x = mx - 9; x <= mx + 9; x++) {
+    const dx = (x - mx) * CW / CH * 1.0, dy = (y - my);
+    const d1 = Math.hypot(dx, dy), d2 = Math.hypot(dx - 2.6, dy - 1.2);
+    if (d1 > R || d2 < R * 0.86) continue;
+    const edge = d1 > R - 1 || d2 < R * 0.86 + 1;
+    put(x, y, edge ? (dx < 0 ? '(' : ':') : (hash(x, y, 1) < 0.5 ? ':' : '.'), mix(P.cream, P.gold, 0.25), a * (edge ? 0.95 : 0.55), -90);
+  }
+}
+const HEART_S = ["(\\/)", " \\/ "];
+const HEART_M = [" .-. .-. ", "(   '   )", " '.   .' ", "   '.'   "];
+function drawHearts(t) {
+  for (const h of HEARTS) {
+    const age = t - h.t0;
+    if (age < 0) continue;
+    const spr = h.big ? HEART_M : HEART_S;
+    const y = 101 - age * h.sp;
+    if (y < -5) continue;
+    const x = h.x + Math.sin(t * 0.9 + h.ph) * 2.5;
+    const a = ease(age / 1.2) * ease((y + 4) / 14) * 0.85;
+    const col = P[h.col];
+    spr.forEach((row, r) => [...row].forEach((ch, c) => { if (ch !== ' ') put(x + c, y + r, ch, col, a, 7); }));
+  }
+}
+function drawGlints(t, k) {
+  if (k <= 0) return;
+  for (const g of GLINTS) {
+    const tw = Math.pow(Math.max(0, Math.sin(t * g.s + g.p)), 6);
+    if (tw < 0.05) continue;
+    put(g.x, g.y + Math.sin(t * 0.5 + g.p) * 0.8, tw > 0.6 ? '*' : '+', g.c < 0.5 ? P.gold : P.pink, tw * k, 6);
+  }
+}
+function drawPetals(t) {
+  for (const p of PETALS) {
+    const rose = ROSES[p.r];
+    if (!rose.head || t < p.t0) continue;
+    const age = t - p.t0;
+    const x = rose.head[0] / CW + p.dx * 10 + Math.sin(age * 1.7 + p.p) * 2;
+    const y = rose.head[1] / CH + age * 4.5;
+    if (y > 88) continue;
+    put(x, y, Math.sin(age * 3 + p.p) > 0 ? ')' : '(', rose.red ? [255, 80, 105] : P.pink, ease(age), 16);
+  }
+}
+
+// one frame
+function render(t) {
+  clearGrid();
+  const L = boxLight(t);
+  drawStars(t, ease(ph(t, 0, 2.5)) * (1 - 0.25 * ph(t, 20, 30)));
+  drawMoon(t);
+  drawBeams(t, L);
+  drawRisers(t, L);
+  drawBoxBody(t, L);
+  if (t < 21) {
+    const lid = buildLid(t);
+    const lift = easeIO(ph(t, 15.0, 17.6));
+    const drift = easeIO(ph(t, 17.2, 20.4));
+    const ang = (-0.06 * lift * Math.sin(t * 3)) - 0.42 * drift;
+    const ox = LID_OX * CW - drift * 120;
+    const oy = LID_OY * CH - lift * 90 - drift * 330;
+    drawGrid(lid, ox, oy, t < 15 ? 0 : ang, 1, 12, t, ph(t, 18.2, 20.8));
+  }
+  drawBow(t);
+  drawStrands(t);
+  for (const r of ROSES) drawRose(r, t);
+  if (t > 41) blockSprite(GIRL, GX0, GY0, 9.5);
+  if (t > 43) blockSprite(CAT, KX0, KY0, 9.5);
+  if (t > 45) for (let y = BY0; y <= BY1; y++) for (let x = BX0; x <= BX1 + D; x++) block(x, y, 9.5);
+  drawHair(t);
+  drawFigure(GIRL_CELLS, GIRL, GIRL_BLINK, blinkOn(t, 3.9, 0.7), t, 20);
+  drawFigure(CAT_CELLS, CAT, CAT_BLINK, blinkOn(t, 5.1, 2.3), t, 21);
+  drawTail(t);
+  drawHearts(t);
+  drawGlints(t, ease(ph(t, 49.5, 53)));
+  drawPetals(t);
+  const amb = 0.10 + 0.32 * L + 0.18 * ease(ph(t, 50, 56));
+  composite(amb, ease(ph(t, 0, 1.2)));
+}
+
+// draw the characters + glow
+const FONT = 'bold 19px "Courier New", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
+function composite(amb, fade) {
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.clearRect(0, 0, W, H);
+  sctx.font = FONT; sctx.textAlign = 'center'; sctx.textBaseline = 'middle';
+  for (let i = 0; i < N; i++) {
+    if (bch[i] === ' ' || bA[i] <= 0.01) continue;
+    const x = i % COLS, y = (i / COLS) | 0;
+    sctx.fillStyle = `rgba(${bR[i] | 0},${bG[i] | 0},${bB[i] | 0},${(bA[i] * fade).toFixed(3)})`;
+    sctx.fillText(bch[i], x * CW + CW / 2, y * CH + CH / 2 + 1);
+  }
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const g = ctx.createRadialGradient(W / 2 + 30, (BY0 + OFFY) * CH, 0, W / 2, (BY0 + OFFY) * CH - 200, H * 0.62);
+  g.addColorStop(0, `rgba(120,28,58,${amb * fade})`);
+  g.addColorStop(0.45, `rgba(60,12,32,${amb * 0.55 * fade})`);
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.drawImage(scene, 0, 0);
+  gA.clearRect(0, 0, glowA.width, glowA.height);
+  if (HAS_FILTER) gA.filter = 'blur(3px)';
+  gA.drawImage(scene, 0, 0, glowA.width, glowA.height);
+  gB.clearRect(0, 0, glowB.width, glowB.height);
+  if (HAS_FILTER) gB.filter = 'blur(4px)';
+  gB.drawImage(glowA, 0, 0, glowB.width, glowB.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.globalAlpha = 0.75; ctx.drawImage(glowA, 0, 0, W, H);
+  ctx.globalAlpha = 0.55; ctx.drawImage(glowB, 0, 0, W, H);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  const v = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.72);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+}
+
+// playback / replay / export
+let t = 0, playing = true, last = null, recorder = null;
+const $ = id => document.getElementById(id);
+const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function loop(now) {
+  if (window.__fixed) return;
+  if (last === null) last = now;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (playing) t = Math.min(DURATION, t + dt);
+  render(t);
+  $('time').textContent = `${fmt(t)} / ${fmt(DURATION)}`;
+  if (t >= DURATION) {
+    if (recorder && recorder.state === 'recording') recorder.stop();
+    $('play').textContent = 'Play';
+  }
+  requestAnimationFrame(loop);
+}
+$('play').onclick = () => {
+  if (t >= DURATION) { t = 0; playing = true; }
+  else playing = !playing;
+  $('play').textContent = playing ? 'Pause' : 'Play';
+};
+$('replay').onclick = () => { t = 0; playing = true; $('play').textContent = 'Pause'; };
+$('rec').onclick = () => {
+  if (!window.MediaRecorder || !canvas.captureStream) { $('time').textContent = 'Not supported'; return; }
+  const types = ['video/mp4;codecs=avc1.640028', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
+  const mime = types.find(m => MediaRecorder.isTypeSupported(m)) || '';
+  const stream = canvas.captureStream(60);
+  const chunks = [];
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 20e6 } : {});
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Nzsqh.' + ((recorder.mimeType || '').includes('mp4') ? 'mp4' : 'webm');
+    document.body.appendChild(a); a.click(); a.remove();
+    $('rec').disabled = false; $('rec').textContent = 'Export video';
+  };
+  t = 0; playing = true; $('play').textContent = 'Pause';
+  recorder.start(500);
+  $('rec').disabled = true; $('rec').textContent = 'Recording…';
+};
+let idle;
+function wake() { $('bar').classList.remove('hide'); clearTimeout(idle); idle = setTimeout(() => $('bar').classList.add('hide'), 2500); }
+['mousemove', 'touchstart', 'keydown'].forEach(e => addEventListener(e, wake));
+addEventListener('keydown', e => { if (e.code === 'Space') $('play').click(); if (e.key === 'r' || e.key === 'R') $('replay').click(); });
+wake();
+window.renderAt = s => { window.__fixed = true; render(s); };
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

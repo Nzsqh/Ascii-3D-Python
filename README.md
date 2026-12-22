@@ -27,7 +27,7 @@ It writes `Nzsqh.mp4` next to the script.
 
 The ones marked *ray marched* below are a lot heavier, give them a minute (or just use `--save` and go get a coffee).
 
-`ring` also needs `pip install pygame`. `dragon` and `abyss` are plain html, just open them in a browser.
+`ring` also needs `pip install pygame`. `dragon`, `abyss` and `gift-box` are plain html, just open them in a browser.
 
 ## The animations
 
@@ -42,6 +42,7 @@ The ones marked *ray marched* below are a lot heavier, give them a minute (or ju
 | [`love-heart`](love-heart) | a heart made of "i love you" in 44 languages |
 | [`forever`](forever) | two rings drawn in light |
 | [`sakura`](sakura) | a cherry tree in front of the moon, the petals write a message |
+| [`gift-box`](gift-box) | a gift box unties itself, roses grow out of it, then a girl and her cat show up (1 min, browser) |
 
 ### Space
 
@@ -104,6 +105,7 @@ The ones marked *ray marched* below are a lot heavier, give them a minute (or ju
 |---|---|
 | [`dragon`](dragon) | a dragon summoned out of a magic circle |
 | [`abyss`](abyss) | something big wakes up at the bottom of the ocean |
+| [`gift-box`](gift-box) | the gift box, with replay and a button to export the video |
 
 ## Changing stuff
 
